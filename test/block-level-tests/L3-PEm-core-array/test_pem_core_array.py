@@ -1,14 +1,12 @@
 """Black-box PEm array tests using real cores and the public flat interfaces.
 
 Expected behavior comes from the PEm architecture and shared flag contract.
-No hierarchical DUT reads, forces, or internal IRQ probes are used. Helpers,
-tests, and explicit test-only divider generation stay in this one file.
+No hierarchical DUT reads, forces, or internal IRQ probes are used. All tests
+and helpers stay in this one file; simulation compiles the core and divider RTL.
 """
 
 from collections import deque
 from itertools import combinations, product
-from pathlib import Path
-import argparse
 import os
 
 import cocotb
@@ -911,51 +909,4 @@ async def test_continuous_token_ring_program_exercises_sync_link_and_pins(dut):
     await bench.wait_halted()
     await bench.expect_sync(0, False)
     assert len(bench.transfers("rx")) == active * rounds
-
-
-def write_divider_model(destination):
-    destination = Path(destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text("""// Explicit test-only Q12.4 divider from the enable/hold contract.
-`default_nettype none
-
-module clock_divider (
-    input  logic        clk,
-    input  logic        rst,
-    input  logic        i_enable,
-    input  logic [15:0] divisor,
-    output logic        clk_en
-);
-    logic [15:0] phase;
-    logic [16:0] sum;
-    logic [16:0] remainder;
-
-    assign sum = {1'b0, phase} + 17'd16;
-    assign remainder = sum - {1'b0, divisor};
-    assign clk_en = !rst && i_enable && sum >= {1'b0, divisor};
-
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            phase <= 16'd0;
-        end else if (i_enable) begin
-            if (clk_en) begin
-                phase <= remainder[15:0];
-            end else begin
-                phase <= sum[15:0];
-            end
-        end
-    end
-endmodule
-
-`default_nettype wire
-
-""")
-    print("Using a TEST-ONLY divider; actual divider integration remains unverified.")
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--write-divider-model", type=Path, required=True)
-    args = parser.parse_args()
-    write_divider_model(args.write_divider_model)
 

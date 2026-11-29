@@ -2,9 +2,8 @@
 
 Expectations come from .CONTEXT/CONTEXT.md, baseline v0.8. All DUT access is
 through public ports, including architectural register reads through CSR.
-Run `make` with the supplied divider, or `make test-model` to explicitly use
-the test-only Q12.4 divider while its owner's source is empty.
-Use `make coverage USE_DIVIDER_MODEL=1` for optional functional coverage.
+Run `make` with the core and clock_divider RTL.
+Use `make coverage` for functional coverage.
 With Icarus, `WAVES=1` adds read-only debug aliases without changing test checks.
 """
 
@@ -15,6 +14,7 @@ import argparse
 import html
 import json
 import os
+import random
 import re
 
 import cocotb
@@ -210,7 +210,6 @@ class FunctionalCoverage:
         summary = {
             "kind": "black-box functional coverage; not RTL line/branch coverage",
             "core_id": CORE_ID,
-            "divider_model": os.environ.get("PEM_CORE_DIVIDER_MODEL") == "1",
             "passed_tests": self.passed,
             "failed_tests": self.failed,
             "covered": covered,
@@ -224,7 +223,7 @@ class FunctionalCoverage:
             title,
             f"Passing tests: {len(self.passed)}; failed tests: {len(self.failed)}",
             "Only passing-test observations count. No RTL line/branch coverage is measured.",
-            f"Divider: {'test-only model' if summary['divider_model'] else 'owner implementation'}",
+            "Divider: clock_divider RTL",
             "",
         ]
         rows = []
@@ -1195,6 +1194,133 @@ async def test_programmed_divider_integer_and_fractional_execution_cadence(dut):
         assert commits[-1] - commits[0] == 2 * divisor, (divisor, gaps)
         await b.write(SM_CTRL, 0)
         await b.wait_halted(limit)
+
+
+@core_test()
+async def test_fractional_dividers_all_fractions_have_exact_pin_cadence(dut):
+    b = await setup(dut)
+    period_ps = CLOCK_PERIOD_NS * 1000
+    for integer in (1, 2, 3, 7):
+        for fraction in range(16):
+            divisor = (integer << 4) | fraction
+            await b.reset()
+            b.program[:2] = [set_word(0, 1), set_word(0, 0)]
+            await b.write(WRAP, (1 << 10) | (1 << 5))
+            await b.write(PIN_DIR, 1)
+            await b.write(CLKDIV, divisor)
+            transitions = []
+            monitor = cocotb.start_soon(record_pin_transitions(dut, transitions))
+            try:
+                await b.write(SM_CTRL, CONT_RUN)
+                start_ps = b.last_rising_ps
+                expected = [
+                    (start_ps + ((2 * (index + 1) * divisor + 15) // 16) * period_ps,
+                     1 - index % 2)
+                    for index in range(32)
+                ]
+                await wait_until_ps(expected[-1][0] + 2 * SETTLE_PS)
+                assert transitions == expected, (divisor, transitions, expected)
+                await b.expect_bank({PC: 0, PIN_OUT: 0, SM_STATUS: RUNNING})
+            finally:
+                monitor.cancel()
+            await b.write(SM_CTRL, RESET)
+
+
+@core_test()
+async def test_fractional_divider_step_boundaries_and_idle_phase_retention(dut):
+    b = await setup(dut)
+    rng = random.Random(0xC0FFEE)
+    divisors = (0x10, 0x11, 0x18, 0x1F, 0x28, 0x35, 0x123, 0x7F9, 0xFFFF,
+                *(rng.randrange(0x10, 0x10000) for _ in range(8)))
+    for divisor in divisors:
+        await b.reset()
+        b.program[:2] = [set_word(0, 1), set_word(0, 0)]
+        await b.write(CLKDIV, divisor)
+        for index in range(2):
+            prior_clocks = (2 * index * divisor + 15) // 16
+            fetch_clocks = ((2 * index + 1) * divisor + 15) // 16 - prior_clocks
+            commit_clocks = ((2 * index + 2) * divisor + 15) // 16 - prior_clocks
+            await b.write(SM_CTRL, STEP)
+            start_cycles = b.cycles
+            await b.tick(fetch_clocks - 1)
+            await b.expect_bank({SM_CTRL: STEP, PC: index, PIN_OUT: index})
+            await b.tick()
+            await b.expect_bank({SM_CTRL: 0, PC: index, PIN_OUT: index, SM_STATUS: RUNNING})
+            await b.tick(commit_clocks - fetch_clocks - 1)
+            await b.expect_bank({PC: index, PIN_OUT: index, SM_STATUS: RUNNING})
+            await b.tick()
+            assert b.cycles - start_cycles == commit_clocks
+            await b.expect_bank({PC: index + 1, PIN_OUT: 1 - index, SM_STATUS: 0})
+            await b.tick(rng.randrange(17, 80))
+            await b.expect_bank({PC: index + 1, PIN_OUT: 1 - index, SM_STATUS: 0})
+
+
+@core_test()
+async def test_divider_phase_holds_during_frozen_wait_and_resumes_precisely(dut):
+    b = await setup(dut)
+    for divisor in (0x20, 0x38, 0x7F, 0xF1):
+        await b.reset()
+        dut.i_virt_in.value = 0
+        b.program[0] = WAIT_HIGH_PIN0
+        await b.write(CLKDIV, divisor)
+        await b.write(SM_CTRL, STEP)
+        start_cycles = b.cycles
+        await b.tick((divisor + 15) // 16 + 1)
+        await b.expect_bank({SM_CTRL: 0, PC: 0, SM_STATUS: blocked_status(1)})
+        await FallingEdge(dut.clk)
+        dut.i_halt_req.value = 1
+        await b.tick()
+        enabled_clocks = b.cycles - start_cycles
+        credit = (enabled_clocks * 16) % divisor
+        await b.expect(SM_STATUS, blocked_status(1, running=False))
+        await b.write(SM_CTRL, STEP)
+        await b.tick(37)
+        await b.expect_bank({SM_CTRL: STEP, PC: 0, PIN_OUT: 0})
+        dut.i_virt_in.value = 1
+        await FallingEdge(dut.clk)
+        dut.i_halt_req.value = 0
+        start_cycles = b.cycles
+        remaining_clocks = (divisor - credit + 15) // 16
+        await b.tick(remaining_clocks - 1)
+        await b.expect_bank({SM_CTRL: STEP, PC: 0, PIN_OUT: 0})
+        await b.tick()
+        assert b.cycles - start_cycles == remaining_clocks
+        await b.expect_bank({SM_CTRL: 0, PC: 1, PIN_OUT: 0, SM_STATUS: 0})
+
+
+@core_test()
+async def test_divider_phase_reset_and_clkdiv_write_priority(dut):
+    b = await setup(dut)
+    for divisor in (0x11, 0x7F):
+        for action in ("full", "local", "external", "same_divisor", "new_divisor", "rejected"):
+            await b.reset()
+            await b.write(CLKDIV, divisor)
+            elapsed = await b.step(set_word(0, 1), limit=(2 * divisor + 15) // 16 + 2)
+            assert elapsed == (2 * divisor + 15) // 16
+            await b.tick(19)
+            if action == "full":
+                await b.reset()
+            elif action == "local":
+                await b.write(SM_CTRL, RESET)
+            elif action == "external":
+                await FallingEdge(dut.clk)
+                dut.i_soft_reset.value = 1
+                await b.tick()
+                dut.i_soft_reset.value = 0
+            elif action == "same_divisor":
+                await b.write(CLKDIV, divisor)
+            elif action == "new_divisor":
+                await b.write(CLKDIV, 0x28)
+            else:
+                await b.write(CLKDIV, 0xF, rejected=True)
+            active_divisor = await b.read(CLKDIV)
+            expected = (2 * active_divisor + 15) // 16
+            if action == "rejected":
+                expected = (4 * divisor + 15) // 16 - (2 * divisor + 15) // 16
+            pins = (await b.read(PIN_OUT)) ^ 1
+            elapsed = await b.step(set_word(0, pins), limit=expected + 2)
+            assert elapsed == expected, (divisor, action, elapsed, expected)
+            await b.expect_bank({PIN_OUT: pins, SM_STATUS: 0})
 
 
 @core_test()
@@ -2840,49 +2966,6 @@ async def test_continuous_full_isa_sanity_during_host_wait(dut):
     assert b.events == expected_events
 
 
-def write_divider_model(destination):
-    """Generate an explicit simulation dependency; never edit the owner's RTL."""
-    destination = Path(destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(
-        """// Test-only Q12.4 enable model from the architecture contract.
-`default_nettype none
-
-module clock_divider (
-    input  logic        clk,
-    input  logic        rst,
-    input  logic        i_enable,
-    input  logic [15:0] divisor,
-    output logic        clk_en
-);
-    logic [15:0] phase;
-    logic [16:0] sum;
-    logic [16:0] remainder;
-
-    assign sum = {1'b0, phase} + 17'h00010;
-    assign remainder = sum - {1'b0, divisor};
-    assign clk_en = !rst && i_enable && sum >= {1'b0, divisor};
-
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            phase <= 16'd0;
-        end else if (i_enable) begin
-            if (clk_en) begin
-                phase <= remainder[15:0];
-            end else begin
-                phase <= sum[15:0];
-            end
-        end
-    end
-endmodule
-
-`default_nettype wire
-
-"""
-    )
-    print("Using a TEST-ONLY divider model; supplied divider integration is unverified.")
-
-
 def wave_decoder_lines(table, source, target):
     """Emit simulation text from the same TOML used by the desktop decoder."""
     parts = {part[0]: part for part in table["formats"]["parts"]}
@@ -3012,12 +3095,7 @@ def write_wave_probes(destination):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    action = parser.add_mutually_exclusive_group(required=True)
-    action.add_argument("--write-divider-model", type=Path)
-    action.add_argument("--write-wave-probes", type=Path)
+    parser.add_argument("--write-wave-probes", type=Path, required=True)
     args = parser.parse_args()
-    if args.write_divider_model:
-        write_divider_model(args.write_divider_model)
-    else:
-        write_wave_probes(args.write_wave_probes)
+    write_wave_probes(args.write_wave_probes)
 

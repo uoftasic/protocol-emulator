@@ -15,9 +15,10 @@ def main():
     core_file = core_dir / "pem_core.sv"
     divider_file = core_dir / "clock_divider.sv"
 
-    if not core_file.is_file() or not core_file.read_text().strip():
-        print(f"Cannot lint: {core_file} is missing or empty.", file=sys.stderr)
-        return 2
+    for source_file in (core_file, divider_file):
+        if not source_file.is_file() or not source_file.read_text().strip():
+            print(f"Cannot lint: {source_file} is missing or empty.", file=sys.stderr)
+            return 2
 
     verilator = shlex.split(os.environ.get("VERILATOR", "verilator"))
     if not verilator:
@@ -29,21 +30,6 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="lint-", dir=build_dir) as work_dir:
         work_dir = Path(work_dir)
-        if not divider_file.is_file() or not divider_file.read_text().strip():
-            divider_file = work_dir / "clock_divider.sv"
-            divider_file.write_text(
-                "module clock_divider (\n"
-                "    input  logic        clk,\n"
-                "    input  logic        rst,\n"
-                "    input  logic        i_enable,\n"
-                "    input  logic [15:0] divisor,\n"
-                "    output logic        clk_en\n"
-                ");\n"
-                "    assign clk_en = 1'b0;\n"
-                "endmodule\n\n"
-            )
-            print("Lint uses a temporary divider interface stub.", flush=True)
-
         command = verilator + [
             "--lint-only",
             "--Wall",

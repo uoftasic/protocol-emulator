@@ -12,19 +12,19 @@ available on your PATH:
 
 ```sh
 make -B -C test/block-level-tests/L4-PEm-core sim \
-    USE_DIVIDER_MODEL=1 WAVES=1 \
+    WAVES=1 \
     COCOTB_TEST_FILTER=test_integer_divider_spi_clock_data_and_sample_timing \
-    COCOTB_RESULTS_FILE=sim_build/divider_model_0/spi-wave-results.xml
+    COCOTB_RESULTS_FILE=sim_build/rtl_0/spi-wave-results.xml
 ```
 
-`USE_DIVIDER_MODEL=1` explicitly selects the test-only divider while the owner's
-RTL is empty. `-B` rebuilds the waveform instrumentation. The selected test runs
-its divisor/data cases sequentially in the same waveform.
+Simulation compiles `pem_core.sv` and `clock_divider.sv`. `-B` rebuilds the
+waveform instrumentation. The selected test runs its divisor/data cases
+sequentially in the same waveform.
 
 The waveform path, relative to the repository root, is:
 
 ```text
-test/block-level-tests/L4-PEm-core/sim_build/divider_model_0/pem_core.fst
+test/block-level-tests/L4-PEm-core/sim_build/rtl_0/pem_core.fst
 ```
 
 ### VS Code Surfer extension
@@ -53,7 +53,7 @@ The menu is version-dependent; manual signal selection also works.
 With the desktop executable available on your PATH, run from the repo root:
 
 ```sh
-surfer test/block-level-tests/L4-PEm-core/sim_build/divider_model_0/pem_core.fst \
+surfer test/block-level-tests/L4-PEm-core/sim_build/rtl_0/pem_core.fst \
     --command-file .surfer/pem_core.sucl
 ```
 

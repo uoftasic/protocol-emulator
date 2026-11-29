@@ -9,24 +9,17 @@ PYTHON ?= python3
 VERILATOR ?= verilator
 YOSYS ?= yosys
 DOT ?= dot
-USE_DIVIDER_MODEL ?= 0
 CORE_ID ?= 0
 FUNCTIONAL_COVERAGE ?= 0
 export CORE_ID
 SRC_DIR = $(CURDIR)/../../../src/L1-PEm-system/L2-PEm-engine/L3-PEm-core-array/L4-PEm-core/
 
 # RTL simulation only (gate-level is done at the top level)
-ifeq ($(USE_DIVIDER_MODEL),1)
-SIM_BUILD = sim_build/divider_model_$(CORE_ID)
-DIVIDER_SOURCE = $(abspath $(SIM_BUILD))/clock_divider_model.sv
-else
 SIM_BUILD = sim_build/rtl_$(CORE_ID)
 DIVIDER_SOURCE = $(SRC_DIR)/clock_divider.sv
-endif
 VERILOG_SOURCES += $(SRC_DIR)/pem_core.sv $(DIVIDER_SOURCE)
 export PEM_CORE_COVERAGE := $(FUNCTIONAL_COVERAGE)
 export PEM_CORE_COVERAGE_DIR := $(abspath $(SIM_BUILD))/coverage
-export PEM_CORE_DIVIDER_MODEL := $(USE_DIVIDER_MODEL)
 
 # Allow `include files from the source dir
 COMPILE_ARGS += -I$(SRC_DIR)
@@ -58,7 +51,7 @@ $(WAVE_SOURCE): test_pem_core.py $(WAVE_DECODERS)
 endif
 endif
 
-.PHONY: lint synth test-model coverage
+.PHONY: lint synth coverage
 lint:
 	VERILATOR="$(VERILATOR)" $(PYTHON) lint_pem_core.py
 
@@ -67,15 +60,6 @@ synth:
 
 coverage:
 	$(MAKE) sim FUNCTIONAL_COVERAGE=1
-
-test-model:
-	@echo "PEm regression uses a test-only divider model; supplied divider integration is unverified."
-	$(MAKE) sim USE_DIVIDER_MODEL=1
-
-ifeq ($(USE_DIVIDER_MODEL),1)
-$(DIVIDER_SOURCE): test_pem_core.py
-	$(PYTHON) test_pem_core.py --write-divider-model $@
-endif
 
 # Use a cocotb venv if one exists (override with: make VENV=/path/to/venv)
 VENV ?= $(HOME)/cocotb-env

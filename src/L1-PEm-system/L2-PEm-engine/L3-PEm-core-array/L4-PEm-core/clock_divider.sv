@@ -17,9 +17,8 @@
 // carries over, which is how fractional divisors work. clk_en is combinational
 // off the registered phase, the divisor input and i_enable.
 //
-// Timing matches the core's test-only divider model (phase resets to 0 and
-// the compare is (phase + 1.0) >= divisor), so the first pulse after reset at
-// divisor 1.0 is on the first enabled clock.
+// Phase resets to zero and the compare is (phase + 1.0) >= divisor, so the
+// first pulse after reset at divisor 1.0 is on the first enabled clock.
 
 `default_nettype none
 
@@ -44,10 +43,14 @@ module clock_divider (
     assign remainder = sum[15:0] - div_eff;
 
     always_ff @(posedge clk) begin
-        if (rst)           phase <= 16'd0;
-        else if (i_enable) phase <= clk_en ? remainder : sum[15:0];
+        if (rst) begin
+            phase <= 16'd0;
+        end else if (i_enable) begin
+            phase <= clk_en ? remainder : sum[15:0];
+        end
     end
 
 endmodule
 
 `default_nettype wire
+
