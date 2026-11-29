@@ -26,9 +26,8 @@ jobs:
       - name: Run tests
         run: |
           cd test
-          # Explicitly use the core's test-only divider until its owner supplies RTL.
-          make clean USE_DIVIDER_MODEL=1
-          make coverage USE_DIVIDER_MODEL=1
+          make clean
+          make coverage
           python -m cocotb_tools.check_results results.xml
 
       - name: Test Summary
