@@ -108,6 +108,66 @@ Builds live under `test/block-level-tests/L3-PEm-core-array/sim_build/` and the
 default result is `test/block-level-tests/L3-PEm-core-array/results.xml`;
 generated artifacts are ignored by Git.
 
+## GPIO Mapping Table tests
+
+The RTL module is `gpio_mapping_table`. All block tests and Python helpers
+are in `test/block-level-tests/L3-GPIO-mapping-table/test_gpio_mapping_table.py`.
+Assertions use public physical/virtual buses, CSR readback/error, and mapping
+hold. The integration fixture connects the actual table, core array, cores,
+and clock dividers through their public interfaces.
+
+From the repository root:
+
+```sh
+make -C test/block-level-tests/L3-GPIO-mapping-table
+make -C test/block-level-tests/L3-GPIO-mapping-table sim
+make -C test/block-level-tests/L3-GPIO-mapping-table matrix
+make -C test/block-level-tests/L3-GPIO-mapping-table parameter-checks
+make -C test/block-level-tests/L3-GPIO-mapping-table integration
+make -C test/block-level-tests/L3-GPIO-mapping-table lint
+```
+
+The default target runs standalone and core-array integration fixtures using
+four cores, 18 physical slots, and an explicit mixed pad-type fixture. `sim`
+runs only standalone tests; `integration` runs only the array fixture.
+`NUM_CORES`, `NUM_PHY`, and `PHY_LAYOUT` select another
+elaborated configuration. Layouts are `mixed`, `absent`, `input`, `output`, and
+`bidirectional`; production pad types come from the wrapper.
+
+The matrix checks minimum/non-power-of-two configurations, 4/5/8 cores, the
+20-slot boundary, homogeneous types, and focused 256-core endpoint checks.
+Invalid parameter checks require the intended range diagnostic. Integration
+checks cover array-wide hold, queued/frozen execution, independent freeze,
+core soft reset, and two-flop pad sampling at integer/fractional core rates.
+Configuration/mode-dependent tests report skips when their required endpoints
+or fixture are absent. All simulation clocks run continuously.
+
+The shared `make -C test` and `make -C test coverage` discover the block
+automatically and run both fixtures. The block combines their results in one
+`results.xml`, keeping each test's executed result once and retaining genuine
+configuration skips. Either fixture's test or runner failure fails the block.
+The existing GitHub workflow includes this combined XML in its summary and
+artifacts. Matrix, parameter checks, and lint remain explicit targets.
+There is no separate GPIO coverage percentage collector. Lint accepts only
+named unused-input advisories caused by fixed absent/input/output pad types;
+other warnings/errors fail.
+
+Builds are in the ignored block `sim_build/` directory. Combined results are at
+`test/block-level-tests/L3-GPIO-mapping-table/results.xml`; each fixture's raw
+XML stays in its selected build directory. Explicit standalone `sim` uses
+the block-root result path unless `COCOTB_RESULTS_FILE` overrides it.
+For a standalone waveform:
+
+```sh
+make -B -C test/block-level-tests/L3-GPIO-mapping-table sim WAVES=1 \
+    COCOTB_TEST_FILTER=test_seeded_transactions_match_endpoint_ownership
+```
+
+The waveform path from the repository root is:
+`test/block-level-tests/L3-GPIO-mapping-table/sim_build/standalone_4_18_mixed/gpio_mapping_table.fst`.
+See [GPIO Mapping Table](../docs/gpio_mapping_table.md) for the register,
+routing, input-pipeline, and programming contracts.
+
 ## PEm core clock and waveforms
 
 For decoded instructions, execution phases, and individual virtual-pin traces
