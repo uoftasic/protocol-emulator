@@ -129,7 +129,7 @@ module pem_link_rx #(
     always_ff @(posedge clk or negedge rst_n) begin : TRANSACTION_SM
         if(!rst_n) begin 
             state_q <= WAIT;
-            payload_len_q <= '{default: '0};
+            for (int j = 0; j < N; j++) payload_len_q[j] <= '0;
             dest_fifo_q <= '0;
             expected_seq <= '0;
             nack_sent <= '0;
@@ -138,7 +138,7 @@ module pem_link_rx #(
             // Stop flush: drop record-level state so the restarted stream is parsed from a header.
             // E[s] and nack_sent are cleared by sm_clr, which is asserted in the same cycle.
             state_q <= WAIT;
-            payload_len_q <= '{default: '0};
+            for (int j = 0; j < N; j++) payload_len_q[j] <= '0;
             dest_fifo_q <= '0;
             expected_seq <= '0;
             nack_sent <= '0;
