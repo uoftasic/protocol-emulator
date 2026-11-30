@@ -1,7 +1,7 @@
 // pem_link_ctrl -- link start/stop control
 // Starts the link when link_en is seen high in IDLE: latch mode, sclk_sel and miso_dly, assert run_req.
 // On link_en low: deassert run_req, wait for clk_idle (byte in flight finished, SCLKs stopped),
-// then flush for one cycle. Merges sm_rst[s] and the global flush into sm_clr[s].
+// then flush for one cycle. Merges sm_rst[s] (registered one cycle) and the global flush into sm_clr[s].
 //
 // link_en is level-sensitive: a link_en that goes high again while stopping is honoured only after
 // the flush, and then restarts the link (config is latched at that point). A link_en already high
@@ -37,7 +37,7 @@ module pem_link_ctrl #(
     output logic [1:0]   sclk_sel_q,     // Latched divider select -> clk
     output logic [1:0]   miso_dly_q,     // Latched MISO sample delay -> clk (passed through raw; clk maps 0 to 1)
     output logic         run_req,        // Run request -> clk; fall = finish byte in flight, then stop
-    output logic [N-1:0] sm_clr,          // sm_rst[s] | global flush; clears rx and tx state in the same cycle
+    output logic [N-1:0] sm_clr,          // registered sm_rst[s] | global flush; clears rx and tx state in the same cycle
     output logic         link_flush,      // One-cycle global flush after stop: also resets record-level parser state
     output logic st_link_busy
 );
@@ -52,17 +52,20 @@ module pem_link_ctrl #(
     state_t state_q, state_d;
     logic   stop_armed_q;   // Set after the first STOP cycle; clk_idle is only trusted once set
     logic   flush;
+    logic [N-1:0] sm_rst_q; // sm_rst registered: cuts the CSR -> rx/tx combinational path, adds 1 cycle
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state_q      <= IDLE;
             stop_armed_q <= 1'b0;
+            sm_rst_q     <= '0;
             mode_q       <= 1'b0;
             sclk_sel_q   <= 2'd0;
             miso_dly_q   <= 2'd2;   // Matches the CSR default
         end else begin
             state_q      <= state_d;
             stop_armed_q <= (state_q == STOP);
+            sm_rst_q     <= sm_rst;
             if (state_q == IDLE && cfg_link_en) begin
                 mode_q     <= cfg_mode;
                 sclk_sel_q <= cfg_sclk_sel;
@@ -84,7 +87,7 @@ module pem_link_ctrl #(
 
     assign run_req = (state_q == RUN);
     assign flush   = (state_q == FLUSH);
-    assign sm_clr  = sm_rst | {N{flush}};
+    assign sm_clr  = sm_rst_q | {N{flush}};
     assign link_flush = flush;
     assign st_link_busy = (state_q != IDLE);
 endmodule
