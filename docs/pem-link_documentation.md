@@ -69,7 +69,7 @@ CSR addresses and register packing are not defined yet; only signal semantics ar
 | `cfg_tx_age` | in | 8 | 16 | Maximum time data may wait in TX FIFO[s], in MOSI byte times: once the oldest byte has waited this long, a record is sent even if the FIFO holds fewer than `tx_batch` bytes. 0 = send as soon as the FIFO is non-empty. |
 | `cfg_ack_every` | in | 8N | 4 per SM | ACK byte-count threshold per SM. 0 = this SM sends no ACK at all (neither count- nor timeout-triggered). 32 is recommended for fixed-rate protocols. |
 | `cfg_ack_timeout` | in | 8N | 32 per SM | ACK timeout per SM, in MOSI byte times, counted from the last ACK sent for this SM; 0 means 256. 256 is recommended for fixed-rate protocols. |
-| `sm_rst` | in | N | — | Per-SM link reset. Driven by both the CSR per-SM reset and the global soft reset. See Per-SM reset. |
+| `sm_rst` | in | N | — | Per-SM link reset, level-sensitive: SM *s* is held in reset for as long as `sm_rst[s]` = 1, which may be any number of cycles (e.g. a CSR bit written 1, then 0). Driven by both the CSR per-SM reset and the global soft reset. See Per-SM reset. |
 | `clr_hdr_err` | in | 1 | — | Single-cycle pulse; clears `st_hdr_err`. |
 | `clr_nack` | in | N | — | Single-cycle pulse per SM; clears `st_nack_cnt[s]`. |
 
@@ -110,7 +110,7 @@ CSR addresses and register packing are not defined yet; only signal semantics ar
 | `miso_dly_q` | ctrl → clk | 2 | Latched MISO sample delay, raw CSR value; clk maps 0 to 1. |
 | `run_req` | ctrl → clk | 1 | 1 = run the SCLKs. On fall, clk finishes the byte in flight, then stops. |
 | `clk_idle` | clk → ctrl, tx | 1 | Both SCLKs stopped low on a byte boundary. ctrl flushes after it; TX drives MOSI = 0 while it is high. Must go low within 2 `clk` of `run_req` rising; ctrl ignores it in the first stop cycle. |
-| `sm_clr` | ctrl → rx, tx | N | `sm_rst[s]` OR global flush. Clears that SM's state in both blocks in the same cycle. |
+| `sm_clr` | ctrl → rx, tx | N | `sm_rst[s]` OR global flush. Clears that SM's state in both blocks in the same cycle. A level, not a pulse: both blocks must keep the SM cleared on every cycle it is high. |
 | `link_flush` | ctrl → rx | 1 | One-cycle global flush after a stop, asserted together with `sm_clr`. `sm_clr` alone keeps the record framing (a record in flight is skipped by its length code); `link_flush` instead returns the MISO parser and its bit-level state to reset, because the MCU restarts with a fresh stream. TX needs no separate signal: it resets its scheduler and serializer while `clk_idle` is high. |
 
 ### 3.3 External port assignment
@@ -249,13 +249,14 @@ Mode 1 runs a single protocol (including Ethernet and high-speed SPI slave) and 
 
 ## 7. Per-SM reset
 
-`sm_rst[s]` resets one SM's link without touching the others or any configuration.
+`sm_rst[s]` resets one SM's link without touching the others or any configuration. It is a level: the effects below apply on every cycle it is high, and the SM restarts when it falls.
 
 - Flushes RX FIFO[s] and TX FIFO[s].
 - Clears E[s], C[s], the last-reported value, and the NACK/ACK pending flags (including `nack_sent`).
 - If the MISO parser is in the middle of a record for SM *s* (its SEQ or payload), the rest of that record is still counted by its length code but discarded: nothing is written to RX FIFO[s], no NACK is raised, and `st_hdr_err` does not count. The parser then waits for the next header. In mode 1, a CLK1 pause for that record is released, since RX FIFO[s] is now empty.
 - If a TX record for SM *s* is being transmitted on MOSI, the remaining payload bytes are padded with `0x00` so the record length stays valid.
 - If an ACK or NACK for SM *s* has sent its first byte but not its second, the second byte is sent as `0x00`. This matches the cleared state: ACK 0 = nothing pulled since reset, NACK 0 = resend from position 0.
+- While `sm_rst[s]` stays high, RX FIFO[s] and TX FIFO[s] are cleared every cycle: bytes the SM pushes are dropped, and MISO records for SM *s* are skipped by their length code without NACK.
 - Afterwards the SM's byte stream restarts at position 0, and the MCU restarts its SEQ at 0.
 - Both the CSR per-SM reset and the global soft reset must drive `sm_rst`.
 - Before loading an imem program that uses a different protocol, assert `sm_rst` for the affected SMs to discard stale data.
@@ -267,3 +268,4 @@ These do not affect the RTL but are required for correct operation.
 - Write each record's payload and SEQ into the DMA ring first, and its header last, so a partially written record is read as idle bytes.
 - In mode 1, write all records of an Ethernet frame into the ring before writing the header of the first record; otherwise idle bytes can appear in the middle of the frame and under-run the SM.
 - On NACK, resend SM *s* data starting at position E[s].
+- To reset SM *s*: (1) stop queuing records for SM *s*, remove any of its records still in the DMA ring, and wait until every byte of SM *s* already handed to the SPI slave has been clocked out; (2) write `sm_rst[s]` = 1; (3) write `sm_rst[s]` = 0; (4) send new records for SM *s* starting at SEQ 0. Records sent while `sm_rst[s]` is still 1 are discarded without a NACK; if they were the last data for SM *s*, nothing triggers a NACK afterwards and the data is lost until the MCU resends it on its own.
