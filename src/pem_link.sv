@@ -63,6 +63,7 @@ module pem_link #(
     wire           run_req;      // ctrl -> clk: 1 = run the SCLKs; on fall, finish the byte in flight then stop
     wire           clk_idle;     // clk -> ctrl, tx: both SCLKs stopped low on a byte boundary
     wire [N-1:0]   sm_clr;       // ctrl -> rx, tx: sm_rst[s] OR global flush, clears both sides in one cycle
+    wire           link_flush;   // ctrl -> rx: global flush after stop; parser returns to WAIT
 
     wire           miso_smp;     // clk -> rx: sample MISO this cycle
     wire           miso_last;    // clk -> rx: this sample is the last bit (bit 0) of the byte
@@ -88,7 +89,9 @@ module pem_link #(
         .sclk_sel_q   (sclk_sel_q),
         .miso_dly_q   (miso_dly_q),
         .run_req      (run_req),
-        .sm_clr       (sm_clr)
+        .sm_clr       (sm_clr),
+        .link_flush   (link_flush),
+        .st_link_busy ()
     );
 
     pem_link_clk u_clk (
@@ -116,6 +119,7 @@ module pem_link #(
         .miso_last    (miso_last),
         .mode_q       (mode_q),
         .sm_clr       (sm_clr),
+        .link_flush   (link_flush),
         .rx_data      (rx_data),
         .rx_valid     (rx_valid),
         .rx_ready     (rx_ready),

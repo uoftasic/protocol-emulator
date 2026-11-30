@@ -38,6 +38,7 @@ module pem_link_ctrl #(
     output logic [1:0]   miso_dly_q,     // Latched MISO sample delay -> clk (passed through raw; clk maps 0 to 1)
     output logic         run_req,        // Run request -> clk; fall = finish byte in flight, then stop
     output logic [N-1:0] sm_clr,          // sm_rst[s] | global flush; clears rx and tx state in the same cycle
+    output logic         link_flush,      // One-cycle global flush after stop: also resets record-level parser state
     output logic st_link_busy
 );
 
@@ -84,6 +85,7 @@ module pem_link_ctrl #(
     assign run_req = (state_q == RUN);
     assign flush   = (state_q == FLUSH);
     assign sm_clr  = sm_rst | {N{flush}};
+    assign link_flush = flush;
     assign st_link_busy = (state_q != IDLE);
 endmodule
 

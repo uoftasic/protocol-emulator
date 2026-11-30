@@ -24,6 +24,8 @@ module pem_link_rx #(
     // ---- From pem_link_ctrl ----
     input  wire           mode_q,       // Latched mode: FIFO full -> drop (0) or pause CLK1 (1)
     input  wire [N-1:0]   sm_clr,       // Clear SM s: RX FIFO, E[s], nack_sent[s]; an in-flight MISO record for s is skipped to its end
+    input  wire           link_flush,   // Global flush after stop: the MCU restarts a fresh stream, so the parser and
+                                        // bit-level state return to their reset values (sm_clr is asserted too)
 
     // ---- SM-side RX handshake ----
     output wire [8*N-1:0] rx_data,      // Head byte of RX FIFO[s]
@@ -108,6 +110,10 @@ module pem_link_rx #(
             first_q <= 1'b1;
             done_q  <= 1'b0;
             hold_q  <= 1'b0;
+        end else if(link_flush) begin
+            first_q <= 1'b1;
+            done_q  <= 1'b0;
+            hold_q  <= 1'b0;
         end else begin
             if(miso_smp) first_q <= miso_last;
 
@@ -122,6 +128,15 @@ module pem_link_rx #(
 
     always_ff @(posedge clk or negedge rst_n) begin : TRANSACTION_SM
         if(!rst_n) begin 
+            state_q <= WAIT;
+            payload_len_q <= '{default: '0};
+            dest_fifo_q <= '0;
+            expected_seq <= '0;
+            nack_sent <= '0;
+            skip_q <= 1'b0;
+        end else if(link_flush) begin
+            // Stop flush: drop record-level state so the restarted stream is parsed from a header.
+            // E[s] and nack_sent are cleared by sm_clr, which is asserted in the same cycle.
             state_q <= WAIT;
             payload_len_q <= '{default: '0};
             dest_fifo_q <= '0;

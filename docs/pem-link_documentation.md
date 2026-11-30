@@ -88,7 +88,7 @@ CSR addresses and register packing are not defined yet; only signal semantics ar
 
 | Block | Responsibilities | State owned |
 | --- | --- | --- |
-| `pem_link_ctrl` | Detect `link_en` rising and falling edges. On rising, latch `mode`, `sclk_sel` and `miso_dly`, and assert `run_req`. On falling, deassert `run_req`, wait for `clk_idle` (byte in flight done, SCLKs stopped), then flush. Merge `sm_rst[s]` and the global flush into `sm_clr[s]`. | `mode_q`, `sclk_sel_q`, `miso_dly_q`, `run_req` |
+| `pem_link_ctrl` | Detect `link_en` rising and falling edges. On rising, latch `mode`, `sclk_sel` and `miso_dly`, and assert `run_req`. On falling, deassert `run_req`, wait for `clk_idle` (byte in flight done, SCLKs stopped), then flush for one cycle. Merge `sm_rst[s]` and the global flush into `sm_clr[s]`; also output the global flush alone as `link_flush`. | `mode_q`, `sclk_sel_q`, `miso_dly_q`, `run_req` |
 | `pem_link_clk` | Divider counter (÷4/8/16/32, 50% duty). Drive `sclk_rx` and `sclk_tx` (identical in mode 0). Count bits and bytes for both directions. Generate MISO sample strobes (`miso_dly_q` `clk` after each CLK1 falling edge) and MOSI load/shift strobes. In mode 1, sample `clk1_hold` at each CLK1 byte boundary and hold CLK1 low for that byte if set. When `run_req` falls, finish the current byte, stop both SCLKs and assert `clk_idle`. | Divider count, bit/byte counters, CLK1 run/hold state |
 | `pem_link_rx` | MISO deserializer. Record parser (wait-header / SEQ / payload / skip). SEQ vs E[s] compare and E[s] update. `nack_sent` and NACK requests. RX FIFO × N and the SM `rx_*` handshake. FIFO full: drop the rest of the record (mode 0), or predict `clk1_hold` one byte ahead (mode 1). Header-error counter and RX FIFO levels. | E[s], `nack_sent[s]`, parser FSM, RX FIFOs, `st_hdr_err` |
 | `pem_link_tx` | TX FIFO × N and the SM `tx_*` handshake, with oldest-byte age for `tx_age`. C[s] from `rx_pop`. ACK pending from `ack_every` / `ack_timeout`; NACK pending from `nack_req`. Scheduler: NACK > ACK > TX record (round-robin, `tx_batch` / `tx_age` eligibility, largest encodable length) > idle. Pad an in-flight record with `0x00` on `sm_clr`. MOSI serializer. NACK counters and TX FIFO levels. | C[s], last-reported C, ACK timers, NACK pending, TX FIFOs, scheduler state, `st_nack_cnt` |
@@ -111,6 +111,7 @@ CSR addresses and register packing are not defined yet; only signal semantics ar
 | `run_req` | ctrl → clk | 1 | 1 = run the SCLKs. On fall, clk finishes the byte in flight, then stops. |
 | `clk_idle` | clk → ctrl, tx | 1 | Both SCLKs stopped low on a byte boundary. ctrl flushes after it; TX drives MOSI = 0 while it is high. Must go low within 2 `clk` of `run_req` rising; ctrl ignores it in the first stop cycle. |
 | `sm_clr` | ctrl → rx, tx | N | `sm_rst[s]` OR global flush. Clears that SM's state in both blocks in the same cycle. |
+| `link_flush` | ctrl → rx | 1 | One-cycle global flush after a stop, asserted together with `sm_clr`. `sm_clr` alone keeps the record framing (a record in flight is skipped by its length code); `link_flush` instead returns the MISO parser and its bit-level state to reset, because the MCU restarts with a fresh stream. TX needs no separate signal: it resets its scheduler and serializer while `clk_idle` is high. |
 
 ### 3.3 External port assignment
 
@@ -148,7 +149,7 @@ CSR addresses and register packing are not defined yet; only signal semantics ar
 1. After reset, `link_en` = 0: both SCLKs are held low, and MOSI is 0.
 2. The MCU sets up its DMA, enables its SPI slave while SCLK is low, writes `mode`, `sclk_sel`, `miso_dly` and the other configuration over UART, and finally sets `link_en` = 1.
 3. On the rising edge of `link_en`, the PEm latches `mode`, `sclk_sel` and `miso_dly`, starts the divider from 0 and starts clocking. Both sides count bytes from the first SCLK rising edge.
-4. When `link_en` is cleared, the byte in flight completes, then the clocks stop. All FIFOs are flushed, and every SM's link state (E, C, last-reported value, pending flags) is cleared.
+4. When `link_en` is cleared, the byte in flight completes, then the clocks stop. All FIFOs are flushed, and every SM's link state (E, C, last-reported value, pending flags) is cleared. The MISO parser returns to waiting for a header: a record cut off by the stop is abandoned, and the stream after the restart is parsed from its first byte.
    `link_en` is level-sensitive: if it is set again before the stop completes, the PEm first finishes the stop and flush, then restarts and latches the configuration at that point. The MCU must therefore have its SPI slave reset and ready before setting `link_en` again, not merely before the restart it expects.
 5. **Re-alignment:** after byte slip (the MCU slave counted too many or too few bits), clear `link_en`, have the MCU reset its SPI slave, then repeat steps 2 and 3. Without CS this is the only re-alignment mechanism.
 
