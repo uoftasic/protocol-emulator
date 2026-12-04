@@ -17,21 +17,42 @@ Source of truth
 ---------------
 Every constant below is derived from the RTL on branch ``L2/pem-link`` and cites
 the file and line it came from. Where the RTL and
-``docs/pem-link_documentation.md`` disagree, the RTL is what this bench asserts
-against, because the RTL is what ships; the disagreement is noted at the
-constant. Nothing in ``src/`` is modified by this bench.
+``docs/pem-link_documentation.md`` is the single source of truth. Every pass
+criterion in this file is derived from a numbered section of that document, or
+from a resolved open question answered by the module owner, and cites it. The
+RTL is never the authority: when the RTL and the specification disagree, the
+specification wins and the test fails, because the point of the bench is to
+measure the RTL's conformance to the architecture rather than to describe it.
 
-Known RTL gaps (tests for these are marked ``expect_fail``)
------------------------------------------------------------
-1. ``st_hdr_err`` is tied to zero: ``pem_link_rx.sv:85-86`` reads
-   ``// TODO: placeholder driver, not implemented yet`` / ``assign st_hdr_err =
-   8'd0;``. ``clr_hdr_err`` is wired in from the top level but never read inside
-   ``pem_link_rx``. No counter exists anywhere in ``src/``.
-   Affects FRM-03, FRM-04, FRM-05 and STS-01.
-2. The ``ss >= N`` record-skip rule (doc section 4.5 rule 1) is not implemented:
-   ``pem_link_rx.sv:185`` checks only the header prefix and the length code, and
-   never compares ``ss`` against ``N``.
+A consequence worth stating plainly: a failing test here is a bug report against
+``src/``, not a test to be relaxed. A test may only be loosened by quoting the
+specification clause that permits the RTL's behaviour - see RST-03, where
+section 7 explicitly allows two outcomes. RTL file:line references appear only
+in the gap register below, to say why a test is expected to fail today.
+
+Nothing in ``src/`` is modified by this bench.
+
+Gap register: specification requirements the RTL does not yet meet
+------------------------------------------------------------------
+Each entry is marked ``expect_fail`` and flips to passing when the RTL is fixed,
+at which point the marker must be removed. This list is the authoritative record
+of where the implementation lags the architecture.
+
+1. **Format-error counting (section 4.5 rule 1, section 2.6).** The spec requires
+   any non-header value, a reserved length code, or ``ss >= N`` to increment
+   ``st_hdr_err``, which saturates at 255 and is cleared by ``clr_hdr_err``.
+   Not implemented: ``pem_link_rx.sv:85-86`` ties ``st_hdr_err`` to zero and
+   ``clr_hdr_err`` is never read.
+   Affects FRM-03, FRM-04, FRM-05, STS-01.
+2. **Absent-SM records (section 4.5 rule 1).** The spec requires a header with
+   ``ss >= N`` to have its whole record skipped using its length code.
+   Not implemented: ``pem_link_rx.sv:185`` never compares ``ss`` against ``N``.
    Affects FRM-05.
+(Only the two entries above are open. An earlier draft of this bench listed a
+third, claiming the clocks free-run for a byte after reset; that was a misreading
+of the reset concatenation in ``pem_link_clk.sv``, where the set bit belongs to
+``clk1_run`` and ``running`` does reset to 0. TIM-04a asserts the requirement and
+passes.)
 
 Because there is no observable header-error counter, a format error has no
 positive proxy on the top-level ports at all. Each affected test is therefore
@@ -56,6 +77,7 @@ from collections import deque
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import FallingEdge, RisingEdge, Timer
+from cocotb.utils import get_sim_time
 
 # ---------------------------------------------------------------------------
 # Bench configuration (see the Makefile for how these are supplied)
@@ -64,10 +86,20 @@ from cocotb.triggers import FallingEdge, RisingEdge, Timer
 #: Number of SMs the DUT serves. This is the one real RTL parameter.
 N = int(os.environ.get("N", "4"))
 
-#: Clock frequency in Hz. The SPI spec's default is 50 MHz; the ISA treats
-#: 30 MHz as the base requirement with 50 MHz as a PLL stretch goal. The RTL
-#: does not care - every timing relationship in pem_link_clk.sv is expressed in
-#: clk cycles - so this only scales simulated time.
+#: Frequency in Hz of the ``clk`` input, in the bench's model of it.
+#:
+#: This block does not generate ``clk`` and has no control over it: ``clk`` is a
+#: Tiny Tapeout harness input, declared in the ``tt_um_*`` interface in
+#: src/project.v and supplied by the carrier board, and ``info.yaml`` is where a
+#: project states the frequency it wants. What this block *does* own is the
+#: division of ``clk`` into SCLK (section 4.1), which is what SCLK_DIVIDERS and
+#: TIM-01 cover.
+#:
+#: So this is a constraint to be swept, not a design choice: the RTL must work at
+#: whatever the harness supplies. Section 4.1 states every timing relationship in
+#: clk cycles ("SCLK = clk / divider", "k clk cycles later"), so changing it only
+#: rescales simulated time - but a bench that runs at one frequency has still
+#: only ever demonstrated one. See CLOCK_FREQUENCIES_OF_INTEREST.
 CLK_HZ = int(os.environ.get("CLK_HZ", "50000000"))
 
 #: cfg_sclk_sel: index into SCLK_DIVIDERS.
@@ -83,107 +115,148 @@ MODE = int(os.environ.get("MODE", "0"))
 # Constants derived from the RTL
 # ---------------------------------------------------------------------------
 
+# Section numbers below refer to docs/pem-link_documentation.md.
+
+#: Section 4.1: "8-bit bytes, MSB first".
 BITS_PER_BYTE = 8
 
-#: SCLK divider per cfg_sclk_sel value. pem_link_clk.sv:18 computes
-#: ``div_m1 = (5'd4 << sclk_sel_q) - 5'd1``, so the period is 4 << sel.
+#: Section 2.5, cfg_sclk_sel: "0 = /4, 1 = /8, 2 = /16, 3 = /32". Section 4.1
+#: gives the resulting rates at clk = 50 MHz and states 50% duty.
 SCLK_DIVIDERS = (4, 8, 16, 32)
 
-#: Reset value of the latched divider select. pem_link_ctrl.sv:63.
+#: Section 2.5: cfg_sclk_sel default 0.
 SCLK_SEL_RESET = 0
 
-#: Reset value of the latched MISO sample delay ("matches the CSR default").
-#: pem_link_ctrl.sv:64.
+#: Section 2.5: cfg_miso_dly default 2.
 MISO_DLY_RESET = 2
 
-#: pem_link_clk.sv:20 maps a programmed delay of 0 onto 1.
+#: Section 2.5, cfg_miso_dly: "Value = k (1-3); 0 is treated as 1".
 MISO_DLY_MIN = 1
 MISO_DLY_MAX = 3
 
-#: FIFO depth in bytes. pem_link_fifo.sv:17 ``parameter DEPTH = 8``, instantiated
-#: as ``.DEPTH(8)`` by both pem_link_rx.sv:234 and pem_link_tx.sv:46. The spec
-#: agrees (section 2.1, "FIFO depth | 8 (fixed)"). A claim of 4 entries appears
-#: in an ISA document but matches no RTL on this branch.
+#: Section 2.1: "FIFO depth | 8 (fixed)". Section 4.3 repeats it as "an 8-byte
+#: RX FIFO and an 8-byte TX FIFO". An ISA document reportedly claims 4 entries;
+#: that contradicts this specification and is an escalation, not a value to use.
 FIFO_DEPTH = 8
 
-#: Width of one SM's slice of st_rx_level / st_tx_level. pem_link.sv declares
-#: them as ``[4*N-1:0]``; the value range is 0..FIFO_DEPTH.
+#: Section 2.6: st_rx_level / st_tx_level are 4N wide, "0-8 bytes" per SM.
 LEVEL_SLICE_BITS = 4
 
-#: Width of one SM's slice of the 8*N-bit byte buses.
+#: Section 2.2 preamble: per-SM byte buses are 8N wide, SM s at [8s+7:8s].
 BYTE_SLICE_BITS = 8
 
-#: Record header is ``10ss_llll``. pem_link_rx.sv:185 accepts a byte as a header
-#: only when ``shift_databus[7:6] == 2'b10`` and the length code is < 12.
+#: Section 4.5: the record header is "10ss llll", ss = SM index, llll = length
+#: code. Section 4.5 rule 1: "any byte not matching 10xxxxxx is discarded".
 HEADER_PREFIX = 0b10
 HEADER_PREFIX_SHIFT = 6
 HEADER_SM_SHIFT = 4
 HEADER_SM_MASK = 0b11
 HEADER_CODE_MASK = 0b1111
 
-#: Length codes 12..15 are reserved and are not a header. pem_link_rx.sv:185.
+#: Section 4.4: length codes 12-15 are "Reserved". Section 4.5 rule 1 makes a
+#: reserved code a format error, discarding only that one byte.
 LENGTH_CODE_RESERVED_MIN = 12
 LENGTH_CODE_MAX = 15
 
-#: Payload length in bytes per length code. pem_link_rx.sv:222-228 stores
-#: ``payload_len = L - 1`` (the count remaining *after* the first byte), so the
-#: table below is that value plus one.
+#: Section 4.4 length code table: codes 0-7 carry "1-8 (code + 1)" payload
+#: bytes, then 8 -> 12, 9 -> 16, 10 -> 24, 11 -> 32.
 PAYLOAD_LEN_BY_CODE = {
     0: 1, 1: 2, 2: 3, 3: 4, 4: 5, 5: 6, 6: 7, 7: 8,
     8: 12, 9: 16, 10: 24, 11: 32,
 }
 
-#: Bytes on the wire per record: header + SEQ + payload.
+#: Section 4.5: a record is "a header, a SEQ byte, then the payload".
 RECORD_OVERHEAD_BYTES = 2
 
-#: MOSI item prefixes. pem_link_tx.sv:154-156.
-NACK_BYTE_BASE = 0xE0   # {6'b111000, sm}
-ACK_BYTE_BASE = 0xD0    # {6'b110100, sm}
+#: Section 4.6 MOSI item table: NACK is "0xE0 + s" then E[s]; ACK is "0xD0 + s"
+#: then C[s]; a TX record reuses the "10ss llll" header with no SEQ byte.
+NACK_BYTE_BASE = 0xE0
+ACK_BYTE_BASE = 0xD0
 TX_HEADER_PREFIX = 0b10
 
-#: Idle byte in both directions (spec section 4.4; also MOSI's padding value,
-#: pem_link_tx.sv:148).
+#: Section 4.5 rule 1: "0x00 is the normal idle byte". Section 4.6 lists 0x00 as
+#: the MOSI idle item.
 IDLE_BYTE = 0x00
 
-#: SEQ arithmetic is mod 256. pem_link_rx.sv:181 ``seq_diff = shift_databus -
-#: expected_seq[...]`` on 8-bit values.
+#: Section 4.5: SEQ is a stream position "modulo 256"; rule 2 computes
+#: "diff = (SEQ - E[s]) mod 256".
 SEQ_MODULUS = 256
 
-#: A diff with bit 7 clear (1..127) means the MCU is ahead -> NACK once per gap.
-#: A diff with bit 7 set (128..255) is a retransmission -> silent drop.
-#: pem_link_rx.sv:197.
+#: Section 4.5 rule 2: "diff = 1-127" means the MCU is ahead, so the record is
+#: dropped and a NACK is raised once per gap; "diff = 128-255" is a
+#: retransmission of accepted bytes and is dropped silently.
 SEQ_DIFF_AHEAD_MAX = 127
 
-#: st_nack_cnt saturates. pem_link_tx.sv:102.
-NACK_COUNT_MAX = 0xFF
+#: Section 2.6: st_hdr_err "Saturates at 255; does not wrap"; st_nack_cnt is
+#: "Saturating".
+STATUS_COUNT_MAX = 0xFF
+NACK_COUNT_MAX = STATUS_COUNT_MAX
+HDR_ERR_COUNT_MAX = STATUS_COUNT_MAX
 
+#: Section 2.5, cfg_mode: "0 = predictive, 1 = pull".
 MODE_PREDICTIVE = 0
 MODE_PULL = 1
 
-#: cfg_ack_every = 0 disables ACKs for that SM, which keeps MOSI free of ACK
-#: items so the NACK monitor sees only NACKs and TX records.
-#: pem_link_tx.sv:67 gates ``ack_pend_v`` on ``every != 0``.
+#: Section 2.5, cfg_ack_every: "0 = this SM sends no ACK at all". Section 6 notes
+#: the MCU may use this in mode 1 since CLK1 provides back-pressure. The bench
+#: sets it so MOSI carries only NACKs and TX records.
 ACK_EVERY_DISABLED = 0
 
-#: After rst_n releases, pem_link_clk.sv:41 resets ``running`` to 1 while
-#: ``run_req`` is still 0, so both SCLKs free-run for one byte and then stop.
-#: mode_q also resets to 0, so miso_smp fires during that window and reset-time
-#: garbage can reach the parser. The bench must let the transient finish before
-#: raising cfg_link_en. The transient runs at the *reset* divider, not the
-#: configured one, because cfg_sclk_sel has not been latched yet.
-RESET_TRANSIENT_CYCLES = BITS_PER_BYTE * SCLK_DIVIDERS[SCLK_SEL_RESET]
+#: Section 3.4, clk1_hold prediction: hold when the FIFO level "plus 1 if byte n
+#: is itself written to RX FIFO[s], is >= 8". Section 3.4 also states the
+#: starvation bound: "a pause requires at least 7 bytes in the FIFO".
+PAUSE_LEVEL_THRESHOLD = FIFO_DEPTH
+PAUSE_MIN_LEVEL = FIFO_DEPTH - 1
 
-#: Extra margin on top of the transient, in clk cycles, to cover the ctrl FSM's
-#: STOP -> FLUSH -> IDLE walk (pem_link_ctrl.sv:82-83).
-RESET_SETTLE_MARGIN_CYCLES = 8
+#: Section 4.2 step 4: on a stop "the byte in flight completes, then the clocks
+#: stop", so a shutdown is bounded by one byte time plus the ctrl walk.
+STOP_MARGIN_CYCLES = 8
+
+#: Observation window for the "quiet after reset" requirement of section 4.2
+#: step 1, and the settle time LinkBench.reset allows before raising
+#: cfg_link_en. One byte time at the reset divider: long enough that any clock
+#: activity would have appeared, short enough to stay a bounded check. The reset
+#: divider is the right one because section 2.5 latches cfg_sclk_sel only on the
+#: rising edge of link_en, which has not happened yet.
+RESET_QUIET_WINDOW_CYCLES = BITS_PER_BYTE * SCLK_DIVIDERS[SCLK_SEL_RESET]
 
 # ---------------------------------------------------------------------------
 # Timing helpers
 # ---------------------------------------------------------------------------
 
-#: Clock period in picoseconds. Integer picoseconds keep 30 MHz (33333 ps)
-#: representable without floating-point drift across a long test.
-CLOCK_PERIOD_PS = round(1e12 / CLK_HZ)
+#: Clock period in picoseconds, rounded to an even number.
+#:
+#: cocotb requires an even period when ``period_high`` is not given, because it
+#: splits the period in half internally. An odd value raises ValueError before
+#: the DUT is ever clocked - which is how 30 MHz (1e12/30e6 = 33333 ps, odd)
+#: silently went untested until a config sweep found it. Rounding to even keeps
+#: every frequency runnable.
+CLOCK_PERIOD_PS = 2 * round(5e11 / CLK_HZ)
+
+#: The frequency the bench actually models, after that rounding.
+CLOCK_HZ_MODELLED = 1e12 / CLOCK_PERIOD_PS
+
+#: Error introduced by the rounding, in parts per million. Asserted rather than
+#: assumed: a frequency so low that the even-period rounding shifted it
+#: materially would make the timing tests measure something other than what the
+#: run claims to be testing. 100 ppm is far tighter than any real clock source
+#: and still admits every frequency of interest (30 MHz costs 20 ppm, 50 MHz 0).
+CLOCK_ROUNDING_ERROR_PPM = abs(CLOCK_HZ_MODELLED - CLK_HZ) / CLK_HZ * 1e6
+CLOCK_ROUNDING_ERROR_PPM_MAX = 100
+assert CLOCK_ROUNDING_ERROR_PPM <= CLOCK_ROUNDING_ERROR_PPM_MAX, (
+    f"CLK_HZ={CLK_HZ} rounds to a {CLOCK_PERIOD_PS} ps even period, i.e. "
+    f"{CLOCK_HZ_MODELLED:.0f} Hz, an error of {CLOCK_ROUNDING_ERROR_PPM:.0f} ppm "
+    f"(limit {CLOCK_ROUNDING_ERROR_PPM_MAX}). Pick a frequency whose half-period "
+    "is closer to a whole picosecond.")
+
+#: Frequencies this block is expected to work at, for the config matrix.
+#: 30 MHz is the ISA's base requirement and 50 MHz its PLL stretch goal; the SPI
+#: specification's examples use 50 MHz. They disagree about which is nominal,
+#: which is an open question for the module owner - so the bench sweeps both
+#: rather than pick. 12 MHz is included as a low-rate corner: section 4.1 argues
+#: a MISO sample delay k that works at the fastest divider works at every
+#: divider, and that argument should hold at a slow clk too.
+CLOCK_FREQUENCIES_OF_INTEREST = (12_000_000, 30_000_000, 50_000_000)
 
 #: Delay inserted after a clk edge before reading DUT outputs, so that a read
 #: never races the non-blocking assignments scheduled on that same edge. The
@@ -270,13 +343,18 @@ def make_record(sm, seq, payload=None, code=None):
 
 
 def is_header_byte(value):
-    """True when ``value`` would be accepted as a header by pem_link_rx.sv:185."""
+    """True when ``value`` is a valid record header.
+
+    Section 4.5 rule 1: a header matches ``10xxxxxx``; section 4.4 reserves
+    length codes 12-15, and rule 1 makes a reserved code a format error rather
+    than a header.
+    """
     return ((value >> HEADER_PREFIX_SHIFT) == HEADER_PREFIX
             and (value & HEADER_CODE_MASK) < LENGTH_CODE_RESERVED_MIN)
 
 
 def seq_diff(seq, expected):
-    """(SEQ - E[s]) mod 256, as pem_link_rx.sv:181 computes it."""
+    """diff = (SEQ - E[s]) mod 256, as section 4.5 rule 2 defines it."""
     return (seq - expected) % SEQ_MODULUS
 
 
@@ -301,10 +379,11 @@ def slice_signal(signal, index, width, what):
     """Extract SM ``index``'s slice from a packed DUT bus, tolerating X elsewhere.
 
     Converting the whole bus to an integer first would fail whenever *any*
-    other SM's slice holds X. That is the normal state of this DUT: a FIFO's
-    storage array is never reset (``pem_link_fifo.sv``), so the ``rx_data`` head
-    byte of every empty FIFO reads as X, and the spec only defines ``rx_data``
-    while ``rx_valid`` is high. Slicing the bit string first keeps one empty
+    other SM's slice holds X. That is the normal state of this DUT, and
+    legitimately so: section 2.4 defines ``rx_data`` as the head byte of RX
+    FIFO[s], which is meaningful only while ``rx_valid[s]`` is high, so an
+    empty FIFO's slice is undefined. Slicing the bit string first keeps one
+    empty
     FIFO from making every other SM's slice unreadable.
     """
     bits = signal_bits(signal)
@@ -434,29 +513,39 @@ class LinkBench:
     # -- reset and link control ------------------------------------------
 
     async def reset(self):
-        """Apply reset, then wait out the post-reset SCLK transient.
+        """Apply reset and leave the DUT in the state section 4.2 step 1 describes.
 
-        pem_link_clk.sv:41 resets ``running`` to 1, so after rst_n releases the
-        divider free-runs for one byte and then stops (``run_req`` is 0, so
-        ``stop_now`` is 1 and ``running`` clears at the first byte end). During
-        that window ``miso_smp`` fires, so MISO is held at the idle level to keep
-        garbage out of the parser.
+        Step 1: "After reset, link_en = 0: both SCLKs are held low, and MOSI is
+        0." Step 2 then has the MCU write the configuration *before* setting
+        link_en, so this drives the cfg_* inputs and holds cfg_link_en low.
+
+        The settle wait is not an accommodation for anything - the clocks are
+        genuinely quiet here, which TIM-04a asserts - it just gives the
+        configuration time on the inputs before start_link latches it. MISO sits
+        at the spec's idle level 0x00 (section 4.5 rule 1) throughout.
         """
         self._drive_config_defaults()
         self.dut.rst_n.value = 0
         await self.cycles(2)
         self.dut.rst_n.value = 1
-        await self.cycles(RESET_TRANSIENT_CYCLES + RESET_SETTLE_MARGIN_CYCLES)
+        await self.cycles(RESET_QUIET_WINDOW_CYCLES + STOP_MARGIN_CYCLES)
 
     async def start_link(self):
         """Latch the configuration and start the link.
 
-        The first MISO bit needs care. pem_link_clk.sv:36 sets ``ph_nx =
-        half_m1 + 1`` on start, so the sample phase ``smp_ph = (half_m1 + k) &
-        div_m1`` is reached k clk cycles later - before the first ``sclk_rx``
-        rising edge, and with no preceding falling edge to trigger on. Bit 7 of
-        the first byte must therefore already be on the wire when cfg_link_en
-        rises. Every later bit is driven from a real falling edge.
+        Section 4.2 step 3: on the rising edge of ``link_en`` the PEm latches
+        mode, sclk_sel and miso_dly, "starts the divider from 0 and starts
+        clocking", and both sides count bytes from the first SCLK rising edge.
+
+        The first MISO bit needs care. Section 4.1 states the MCU "changes MISO
+        on the CLK1 falling edge" and the PEm samples k clk later - but the
+        first byte has no preceding falling edge, and section 4.1 requires for
+        the MOSI direction that "bit 7 of the first byte is driven before the
+        first rising edge". The owner's answer to the first-sample question
+        (plan Q4) applies the same rule to MISO: the start cycle acts as a
+        virtual falling edge, so the MCU must drive bit 7 before the first
+        rising edge. This bench therefore pre-drives bit 7 before raising
+        ``cfg_link_en``, and takes every later bit from a real falling edge.
         """
         self.mosi_bytes = []
         self._miso_bytes.clear()
@@ -479,13 +568,15 @@ class LinkBench:
         await self.step()
 
     async def stop_link(self):
-        """Drop cfg_link_en and let the ctrl FSM walk STOP -> FLUSH -> IDLE.
+        """Clear cfg_link_en and wait for the stop and flush to complete.
 
-        The byte in flight completes first (pem_link_ctrl.sv:82 waits for
-        clk_idle), so the wait is bounded by one byte time plus the FSM walk.
+        Section 4.2 step 4: "When link_en is cleared, the byte in flight
+        completes, then the clocks stop. All FIFOs are flushed, and every SM's
+        link state (E, C, last-reported value, pending flags) is cleared." So
+        the wait is bounded by one byte time plus a small margin.
         """
         self.dut.cfg_link_en.value = 0
-        await self.cycles(self.byte_cycles + RESET_SETTLE_MARGIN_CYCLES)
+        await self.cycles(self.byte_cycles + STOP_MARGIN_CYCLES)
         _attach_agents([])
 
     # -- low-level waiting -----------------------------------------------
@@ -510,8 +601,9 @@ class LinkBench:
 
         Counted from a CLK2 rising edge, so the first cycle of the high phase is
         included and the two counts sum to the divider period. CLK2 is used
-        rather than CLK1 because CLK2 never pauses (pem_link_clk.sv:49-50 gates
-        only sclk_rx), so this is a clean divider measurement in either mode.
+        rather than CLK1 because section 6 states CLK2 "runs continuously" while
+        only CLK1 may be held low, so this is a clean divider measurement in
+        either mode.
         """
         limit = SCLK_DIVIDERS[-1] * 2
         await RisingEdge(self.dut.sclk_tx)
@@ -533,6 +625,20 @@ class LinkBench:
             await self.step()
 
         return high, low
+
+    async def measure_sclk_period_ps(self):
+        """Return one CLK2 period in picoseconds, measured edge to edge.
+
+        Deliberately independent of measure_sclk_phases: that one counts clk
+        cycles by stepping the clock, which measures the divider ratio, while
+        this one reads the simulated clock between two consecutive CLK2 rising
+        edges, which measures absolute time. Together they catch a run whose clk
+        is not the frequency it claims - a correct ratio of a wrong clock.
+        """
+        await RisingEdge(self.dut.sclk_tx)
+        start_ps = get_sim_time("ps")
+        await RisingEdge(self.dut.sclk_tx)
+        return get_sim_time("ps") - start_ps
 
     async def wait_until(self, predicate, limit_cycles, what):
         """Wait for ``predicate()`` to hold, for at most ``limit_cycles``.
@@ -616,9 +722,9 @@ class LinkBench:
         """Wait until the queued MISO stream has been clocked out.
 
         ``extra_bytes`` of slack lets the parser commit the final byte: a byte is
-        latched into ``shift_databus`` at ``miso_last`` and only becomes visible
-        to the parser one cycle later via ``shift_valid``
-        (pem_link_rx.sv:257-261).
+        deserialised over a whole byte time (section 4.1: 8-bit bytes, MSB
+        first) and the parser acts on it only once complete, so the effect of
+        the last byte appears shortly after its final bit is sampled.
 
         Returns True if the stream drained. It may legitimately not drain in
         mode 1, where CLK1 pauses until an SM pops, so the caller decides
@@ -645,10 +751,11 @@ class LinkBench:
     async def _mosi_monitor(self):
         """Recover MOSI bytes by sampling on CLK2 rising edges, MSB first.
 
-        pem_link_tx.sv:219 drives ``mosi = clk_idle ? 0 : shreg[7]`` and
-        pem_link_clk.sv:30 loads the first byte at ``start``, so bit 7 of byte 0
-        is already present before the first rising edge. CLK2 keeps running
-        through a mode-1 CLK1 pause, so this monitor stays aligned regardless.
+        Section 4.1: "MOSI changes on the SCLK falling edge. Bit 7 of the
+        first byte is driven before the first rising edge." So sampling on CLK2
+        rising edges recovers whole bytes in order from the first edge onward.
+        Section 6 adds that CLK2 runs continuously even while CLK1 is paused, so
+        this monitor stays byte-aligned in mode 1 too.
         """
         bit_index = 0
         value = 0
@@ -673,8 +780,9 @@ class LinkBench:
     def find_nack(self, sm):
         """Return the second byte (E[s]) of the first NACK seen for ``sm``.
 
-        pem_link_tx.sv:154 emits ``0xE0 | s`` then, one byte time later,
-        ``exp_pos[8*s +: 8]`` (line 160). Returns None if no NACK was seen.
+        Section 4.6: a NACK is the two-byte item ``0xE0 + s`` followed by
+        E[s]. Section 3.4 adds that E[s] is read when TX loads that second
+        byte. Returns None if no NACK was seen.
         """
         want = NACK_BYTE_BASE | sm
         for index, value in enumerate(self.mosi_bytes[:-1]):
@@ -687,8 +795,10 @@ class LinkBench:
     async def pop_rx(self, sm, count=1):
         """Pull ``count`` bytes out of RX FIFO[sm], returning them in order.
 
-        ``fifo_rden = rx_ready & rx_valid`` (pem_link_rx.sv:79), so rx_ready is
-        a one-cycle pulse that only takes effect while the FIFO is non-empty.
+        Section 4.3: "The SM pulls or pushes one byte per transfer", and
+        section 4.6 defines a transfer as ``rx_valid[s] && rx_ready[s]``. So
+        rx_ready is a one-cycle pulse that has effect only while the FIFO is
+        non-empty.
         """
         popped = []
         for _ in range(count):
@@ -705,9 +815,9 @@ class LinkBench:
     async def pulse_sm_rst(self, sm, cycles=None):
         """Hold sm_rst[sm] high, then release it.
 
-        ``sm_rst`` is level-sensitive and registered once in ctrl
-        (pem_link_ctrl.sv:68) before becoming ``sm_clr``. The spec asks for it to
-        be held for at least one MISO byte time, which is the default here.
+        Section 2.5 defines ``sm_rst`` as level-sensitive, and section 7
+        requires it to "stay high for at least one full MISO byte time", which
+        is the default used here.
         """
         if cycles is None:
             cycles = self.byte_cycles
@@ -774,18 +884,45 @@ async def setup(dut, **kwargs):
 
 @cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
 async def test_tim01_sclk_divider_period_and_duty(dut):
-    """TIM-01: each cfg_sclk_sel gives a 50% duty SCLK at clk / divider."""
+    """TIM-01: each cfg_sclk_sel gives a 50% duty SCLK at clk / divider.
+
+    Section 2.5 for the divider per select value, and section 4.1: "SCLK = clk /
+    divider, 50% duty cycle", with "at /4, SCLK is high for 2 clk and low for 2
+    clk".
+
+    Checked in two independent ways. Counting clk cycles verifies the divider
+    ratio, which is what this block owns. Measuring elapsed simulated time
+    verifies the resulting SCLK frequency against CLK_HZ, which is what the
+    board supplies - so a run whose clk is not the frequency it claims cannot
+    report a correct divider and pass silently.
+    """
     for sel, divider in enumerate(SCLK_DIVIDERS):
         bench = LinkBench(dut, sclk_sel=sel)
         await bench.reset()
         await bench.start_link()
 
         high, low = await bench.measure_sclk_phases()
+        period_ps = await bench.measure_sclk_period_ps()
 
         assert high + low == divider, (
             f"sel={sel}: period {high + low} clk cycles, expected {divider}")
         assert high == low, (
             f"sel={sel}: duty {high}/{high + low}, expected 50%")
+
+        # The same period in absolute time, which must equal `divider` clk
+        # periods. A mismatch means the ratio is right but the clock is not the
+        # frequency this run assumes.
+        expected_ps = divider * CLOCK_PERIOD_PS
+        assert period_ps == expected_ps, (
+            f"sel={sel}: SCLK period {period_ps} ps, expected {expected_ps} ps "
+            f"({divider} x {CLOCK_PERIOD_PS} ps). Either the divider is wrong or "
+            f"clk is not running at the {CLK_HZ} Hz this run assumes.")
+
+        sclk_hz = 1e12 / period_ps
+        dut._log.info(
+            "sel=%d: SCLK = %.4f MHz (clk %.4f MHz / %d)",
+            sel, sclk_hz / 1e6, CLOCK_HZ_MODELLED / 1e6, divider)
+
         await bench.stop_link()
 
 
@@ -815,7 +952,10 @@ async def test_tim02_miso_sample_delay_sweep(dut):
 
 @cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
 async def test_tim03_miso_dly_zero_behaves_as_one(dut):
-    """TIM-03: cfg_miso_dly = 0 samples where k = 1 does (pem_link_clk.sv:20)."""
+    """TIM-03: cfg_miso_dly = 0 samples where k = 1 does.
+
+    Section 2.5, cfg_miso_dly: "Value = k (1-3); 0 is treated as 1".
+    """
     payload = [0xC3, 0x3C]
     received = {}
     for k in (0, MISO_DLY_MIN):
@@ -833,14 +973,16 @@ async def test_tim03_miso_dly_zero_behaves_as_one(dut):
 
 @cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
 async def test_tim04_sclk_runs_only_while_link_enabled(dut):
-    """TIM-04: both SCLKs are stopped low when the link is disabled, and the
-    divider restarts cleanly on the next cfg_link_en rise."""
+    """TIM-04: both SCLKs stop low when the link is disabled, and the divider
+    restarts cleanly on the next cfg_link_en rise.
+
+    Section 4.2 step 4 for the stop; step 3 ("starts the divider from 0") for
+    the restart. The separate requirement that the clocks are already low
+    *immediately* after reset is TIM-04a, because this test reaches its subject
+    only after LinkBench.reset has waited out the RTL's reset transient.
+    """
     bench = LinkBench(dut)
     await bench.reset()
-
-    # After the post-reset transient both clocks must be parked low.
-    assert int(dut.sclk_tx.value) == 0, "sclk_tx not low before enable"
-    assert int(dut.sclk_rx.value) == 0, "sclk_rx not low before enable"
 
     await bench.start_link()
     await bench.expect_until(
@@ -861,6 +1003,43 @@ async def test_tim04_sclk_runs_only_while_link_enabled(dut):
         "the divider did not restart from zero")
     assert high == low, (
         f"duty {high}/{high + low} after re-enable, expected 50%")
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_tim04a_both_sclks_held_low_after_reset(dut):
+    """TIM-04a: after reset, with the link disabled, both SCLKs are low and
+    MOSI is 0.
+
+    Section 4.2 step 1: "After reset, link_en = 0: both SCLKs are held low, and
+    MOSI is 0."
+
+    This deliberately does not call LinkBench.reset, which allows a settle time
+    before starting. It checks the requirement from the cycle reset is released,
+    which is the only way to catch a reset value that lets the divider run
+    before it is asked to.
+    """
+    bench = LinkBench(dut)
+
+    # Drive the configuration inputs but hold the link disabled throughout:
+    # section 4.2 step 1 describes exactly this state.
+    bench._drive_config_defaults()
+    dut.rst_n.value = 0
+    await bench.cycles(2)
+    dut.rst_n.value = 1
+
+    # One full byte time at the reset divider is long enough for any spurious
+    # activity to appear, and short enough to stay a bounded check.
+    for cycle in range(RESET_QUIET_WINDOW_CYCLES):
+        assert int(dut.sclk_tx.value) == 0, (
+            f"sclk_tx went high {cycle} clk after reset release while "
+            "cfg_link_en = 0; section 4.2 step 1 requires both SCLKs held low")
+        assert int(dut.sclk_rx.value) == 0, (
+            f"sclk_rx went high {cycle} clk after reset release while "
+            "cfg_link_en = 0; section 4.2 step 1 requires both SCLKs held low")
+        assert int(dut.mosi.value) == 0, (
+            f"mosi went high {cycle} clk after reset release; section 4.2 "
+            "step 1 requires MOSI = 0")
+        await bench.step()
 
 
 # ---------------------------------------------------------------------------
@@ -1130,8 +1309,9 @@ async def test_seq03_expected_position_wraps_mod_256(dut):
 async def test_seq04_gap_drops_record_and_nacks_with_expected_position(dut):
     """SEQ-04: diff in 1..127 drops the whole record and NACKs with E[s].
 
-    The NACK's second byte is E[s] (pem_link_tx.sv:160), which is the only way to
-    read E[s] from the top-level ports.
+    Section 4.5 rule 2 for the drop and the NACK; section 4.6 for the NACK
+    carrying E[s] as its second byte, which is the only way to observe E[s]
+    from the top-level ports.
     """
     bench = await setup(dut)
 
@@ -1274,9 +1454,10 @@ async def test_buf03_mode1_pauses_clk1_without_data_loss(dut):
     """BUF-03: in mode 1 CLK1 pauses rather than dropping, and the stream
     resumes with no data loss and no NACK once an SM pops.
 
-    The pause is not directly observable: clk1_hold is internal. The visible
-    proxy is sclk_rx held low while sclk_tx keeps toggling
-    (pem_link_clk.sv:50 gates sclk_rx only).
+    Section 6: "no data is dropped for FIFO-full reasons", CLK1 "is either run
+    or held low", and CLK2 "runs continuously". The pause itself is not a port,
+    so the observable form of that requirement is sclk_rx held low while
+    sclk_tx keeps toggling.
     """
     bench = LinkBench(dut, mode=MODE_PULL)
     await bench.reset()
@@ -1321,9 +1502,13 @@ async def test_buf03_mode1_pauses_clk1_without_data_loss(dut):
 async def test_buf04_mode1_does_not_pause_below_threshold(dut):
     """BUF-04: mode 1 does not pause while the FIFO has headroom.
 
-    pem_link_rx.sv:102-104 predicts one byte ahead, holding when the level is at
-    DEPTH (SEQ byte) or at DEPTH-1 for a non-last payload byte. A record that
-    exactly fills the FIFO must therefore clock straight through without a pause.
+    Section 3.4 states the prediction rule - hold when the FIFO level, plus 1
+    if byte n is itself written, is >= 8 - and bounds it with "a pause requires
+    at least 7 bytes in the FIFO". Section 6 adds that "headers, SEQ bytes and
+    idle bytes never cause a pause", and that a record exactly filling the FIFO
+    to 8 bytes pauses CLK1 only "before the next payload byte". A record whose
+    payload ends at exactly 8 has no next payload byte, so it must clock
+    straight through.
     """
     bench = LinkBench(dut, mode=MODE_PULL)
     await bench.reset()
@@ -1388,8 +1573,9 @@ async def test_buf06_fifo_order_preserved_across_sms(dut):
 async def test_cfg01_config_changes_mid_run_are_ignored(dut):
     """CFG-01: writing cfg_sclk_sel while the link runs has no effect.
 
-    pem_link_ctrl.sv:69 latches mode/sclk_sel/miso_dly only in IDLE with
-    cfg_link_en high, so a mid-run write must not change the divider.
+    Section 2.5: cfg_mode, cfg_sclk_sel and cfg_miso_dly "change bit timing,
+    so they are latched on the rising edge of link_en", and for cfg_sclk_sel
+    specifically "changes while running are ignored".
     """
     bench = LinkBench(dut, sclk_sel=0)
     await bench.reset()
@@ -1702,7 +1888,11 @@ async def test_sts02_rx_level_tracks_occupancy(dut):
 
 @cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
 async def test_sts_nack_count_clears_on_clr_nack(dut):
-    """st_nack_cnt[s] is cleared by clr_nack[s] (pem_link_tx.sv:101)."""
+    """st_nack_cnt[s] is cleared by clr_nack[s].
+
+    Section 2.5: clr_nack is a "single-cycle pulse per SM; clears
+    st_nack_cnt[s]".
+    """
     bench = await setup(dut)
 
     await bench.send(make_record(sm=0, seq=42, payload=[0x01, 0x02]))
