@@ -412,6 +412,31 @@ _clock_task = None
 #: MISO driver and MOSI monitor coroutines currently attached to the DUT. They
 #: outlive the bench that started them, so they are cancelled before new ones
 #: are attached - otherwise two drivers write dut.miso at once.
+class SpecNotImplemented(Exception):
+    """Raised when the RTL does not yet implement a specification requirement.
+
+    Why this exists rather than ``expect_fail``: cocotb's ``expect_fail`` marks a
+    test as succeeding when it fails *for any reason at all*. A test marked that
+    way reports "passed: failed as expected" even when the bench itself is
+    broken and the stimulus never reached the DUT - which was demonstrated by
+    running the suite with the link deliberately never enabled, where all three
+    expect_fail tests still reported success while 34 other tests failed.
+
+    So a gap-register test must distinguish two outcomes:
+
+    * the requirement is genuinely unimplemented -> raise this exception, which
+      ``expect_error=SpecNotImplemented`` accepts, and the test reports success;
+    * anything else, including a bench fault or a failed positive control ->
+      an ordinary AssertionError, which does NOT satisfy the expectation and so
+      reports a real failure.
+
+    Every test using this must first establish a positive control with plain
+    asserts, proving the link is running and the stimulus lands, before raising
+    it. When the RTL implements the requirement, replace the raise with a plain
+    assert and drop ``expect_error`` from the decorator.
+    """
+
+
 _agents = []
 
 
@@ -639,6 +664,30 @@ class LinkBench:
         start_ps = get_sim_time("ps")
         await RisingEdge(self.dut.sclk_tx)
         return get_sim_time("ps") - start_ps
+
+    async def count_sclk_rising_edges(self, cycles):
+        """Count rising edges on CLK1 and CLK2 over ``cycles`` clk cycles.
+
+        This is how a CLK1 pause is observed from the ports. ``clk1_hold`` is
+        internal, but section 6 requires CLK2 to run "continuously" while CLK1
+        "is either run or held low", so the two edge counts are equal exactly
+        when CLK1 never paused, and CLK1 falls behind by one count per paused
+        byte. Section 3.4 adds that a pause lasts a whole byte, so a deficit is
+        always a multiple of the bits per byte.
+
+        Returns (clk1_edges, clk2_edges).
+        """
+        rx_edges = tx_edges = 0
+        prev_rx = int(self.dut.sclk_rx.value)
+        prev_tx = int(self.dut.sclk_tx.value)
+        for _ in range(cycles):
+            await self.step()
+            now_rx = int(self.dut.sclk_rx.value)
+            now_tx = int(self.dut.sclk_tx.value)
+            rx_edges += (now_rx == 1) and (prev_rx == 0)
+            tx_edges += (now_tx == 1) and (prev_tx == 0)
+            prev_rx, prev_tx = now_rx, now_tx
+        return rx_edges, tx_edges
 
     async def wait_until(self, predicate, limit_cycles, what):
         """Wait for ``predicate()`` to hold, for at most ``limit_cycles``.
@@ -1118,17 +1167,33 @@ async def test_frm03_reserved_length_code_is_not_accepted(dut):
 
 
 @cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps",
-             expect_fail=True)
+             expect_error=SpecNotImplemented)
 async def test_frm03_reserved_length_code_increments_hdr_err(dut):
-    """FRM-03 (expected fail): st_hdr_err counts a reserved length code.
+    """FRM-03 (gap register 1): st_hdr_err counts a reserved length code.
 
-    Unimplemented: pem_link_rx.sv:85-86 ties st_hdr_err to 0. Remove
-    ``expect_fail`` once the counter lands.
+    Section 4.5 rule 1: "a reserved length code (12-15) ... is a format error
+    and increments st_hdr_err". Section 2.6 defines the counter.
+
+    Unimplemented: pem_link_rx.sv:85-86 ties st_hdr_err to 0. When that lands,
+    replace the raise with a plain assert and drop expect_error.
     """
     bench = await setup(dut)
+
+    # Positive control: plain asserts, so a bench fault fails the test rather
+    # than masquerading as the expected gap. See SpecNotImplemented.
+    control = [0xC1, 0xC2]
+    await bench.send(make_record(sm=0, seq=0, payload=control))
+    assert await bench.pop_rx(0, len(control)) == control, (
+        "positive control failed: a valid record was not received, so this "
+        "test cannot say anything about st_hdr_err")
+    assert bench.hdr_err() == 0, (
+        f"st_hdr_err = {bench.hdr_err()} before any bad byte was sent")
+
     await bench.send([make_header(sm=0, code=LENGTH_CODE_RESERVED_MIN)])
-    assert bench.hdr_err() == 1, (
-        f"st_hdr_err = {bench.hdr_err()}, expected 1 after one reserved code")
+    if bench.hdr_err() != 1:
+        raise SpecNotImplemented(
+            f"st_hdr_err = {bench.hdr_err()}, expected 1 after one reserved "
+            "length code (section 4.5 rule 1)")
 
 
 @cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
@@ -1152,39 +1217,80 @@ async def test_frm04_non_header_bytes_are_not_accepted(dut):
 
 
 @cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps",
-             expect_fail=True)
+             expect_error=SpecNotImplemented)
 async def test_frm04_non_header_byte_increments_hdr_err(dut):
-    """FRM-04 (expected fail): st_hdr_err counts a non-header byte.
+    """FRM-04 (gap register 1): st_hdr_err counts a non-header byte.
+
+    Section 4.5 rule 1: "Any other non-header value ... is a format error and
+    increments st_hdr_err". 0x01 is not 0x00, so it is not the idle byte.
 
     Unimplemented: pem_link_rx.sv:85-86 ties st_hdr_err to 0.
     """
     bench = await setup(dut)
+
+    control = [0xD1, 0xD2]
+    await bench.send(make_record(sm=0, seq=0, payload=control))
+    assert await bench.pop_rx(0, len(control)) == control, (
+        "positive control failed: a valid record was not received, so this "
+        "test cannot say anything about st_hdr_err")
+    assert bench.hdr_err() == 0, (
+        f"st_hdr_err = {bench.hdr_err()} before any bad byte was sent")
+
     await bench.send([0x01])
-    assert bench.hdr_err() == 1, (
-        f"st_hdr_err = {bench.hdr_err()}, expected 1 after one bad byte")
+    if bench.hdr_err() != 1:
+        raise SpecNotImplemented(
+            f"st_hdr_err = {bench.hdr_err()}, expected 1 after one non-header "
+            "byte (section 4.5 rule 1)")
 
 
 @cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps",
-             skip=N >= 4, expect_fail=True)
+             skip=N >= 4, expect_error=SpecNotImplemented)
 async def test_frm05_header_for_absent_sm_is_skipped(dut):
-    """FRM-05 (expected fail): a header with ss >= N is skipped by length code.
+    """FRM-05 (gap register 2): a header with ss >= N is skipped by length code.
 
-    Unimplemented: pem_link_rx.sv:185 never compares ss against N, so the record
-    is parsed as though the SM existed. Skipped entirely at N = 4, where ss >= N
-    is unreachable (ss is 2 bits).
+    Section 4.5 rule 1: "With ss >= N the whole record is skipped using its
+    length code", and the format error increments st_hdr_err. Skipped entirely
+    at N = 4, where section 4.5 notes ss >= N "cannot occur" because ss is a
+    2-bit field.
 
-    N = 3 additionally indexes ``payload_len_q`` and ``fifo_full`` out of range
-    and N = 1 degenerates ``dest_fifo_q`` to a null range; both are reported as
-    RTL bugs rather than exercised here.
+    Unimplemented: pem_link_rx.sv:185 never compares ss against N.
+
+    The observed behaviour depends on N, which is why this must raise rather
+    than assert - at N = 3 the RTL accidentally resembles the specification:
+
+    * N = 2: $clog2(2) = 1 bit, so ss = 2 and 3 truncate to FIFO 0 and 1. The
+      record lands in a different, valid SM's FIFO - silent cross-SM corruption.
+    * N = 3: $clog2(3) = 2 bits, so ss = 3 indexes past a 3-entry array. Icarus
+      discards out-of-range writes, so the record *looks* skipped and this test
+      would pass. That is undefined behaviour imitating the fix, not the fix.
+    * N = 1: dest_fifo_q degenerates to a null range [-1:0].
+
+    So a pass here is not evidence the requirement is met; only an
+    implementation of the ss >= N comparison is.
     """
     bench = await setup(dut)
     before = bench.all_rx_levels()
 
+    control = [0xF1, 0xF2]
+    await bench.send(make_record(sm=0, seq=0, payload=control))
+    assert await bench.pop_rx(0, len(control)) == control, (
+        "positive control failed: a valid record for SM 0 was not received, so "
+        "this test cannot say anything about absent-SM handling")
+
+    before = bench.all_rx_levels()
     payload = [0x11, 0x22]
     await bench.send(make_record(sm=N, seq=0, payload=payload))
 
-    assert bench.all_rx_levels() == before, (
-        f"a record for absent SM {N} reached a FIFO: {bench.all_rx_levels()}")
+    if bench.all_rx_levels() != before:
+        raise SpecNotImplemented(
+            f"a record for absent SM {N} reached a FIFO: levels went from "
+            f"{before} to {bench.all_rx_levels()}; section 4.5 rule 1 requires "
+            "the whole record to be skipped by its length code")
+    if bench.hdr_err() == 0:
+        raise SpecNotImplemented(
+            f"st_hdr_err = 0 after a header for absent SM {N}; section 4.5 "
+            "rule 1 counts it as a format error")
+
     assert all(bench.nack_count(sm) == 0 for sm in range(N)), (
         "a record for an absent SM produced a NACK")
 
@@ -1351,6 +1457,18 @@ async def test_seq05_only_one_nack_per_gap(dut):
         f"nack count {bench.nack_count(0)} after three gaps, expected 1: the "
         "NACK-once-per-gap latch is not holding")
 
+    # Suppressing the NACK is only half the rule. Section 4.5 rule 2 requires
+    # every one of these records to be dropped, and section 4.7 that E[s] stay
+    # put so the MCU knows where to resume - without these, RTL that accepted
+    # out-of-order data while staying quiet would pass the count assertion.
+    assert bench.rx_level(0) == 0, (
+        f"level {bench.rx_level(0)} after three out-of-order records, expected "
+        "0: a record ahead of E[s] must be dropped, not accepted")
+    assert not bench.rx_valid(0), "rx_valid asserted with nothing accepted"
+    assert bench.find_nack(0) == 0, (
+        f"the NACK reported E[0] = {bench.find_nack(0)}, expected 0: E[s] must "
+        "not advance on a dropped record")
+
 
 @cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
 async def test_seq06_nack_rearms_after_an_accepted_byte(dut):
@@ -1515,12 +1633,27 @@ async def test_buf04_mode1_does_not_pause_below_threshold(dut):
     await bench.start_link()
 
     payload = [(0x20 + i) & 0xFF for i in range(FIFO_DEPTH)]
-    await bench.send(make_record(sm=0, seq=0, payload=payload))
+    record = make_record(sm=0, seq=0, payload=payload)
+    bench.queue_bytes(record)
 
+    # Watch both clocks for the whole record. A pause is only visible as CLK1
+    # losing rising edges against CLK2, so counting them is the check; the data
+    # assertions below cannot see a pause at all, because mode 1 loses no data
+    # whether it pauses or not.
+    span = (len(record) + 1) * bench.byte_cycles
+    clk1_edges, clk2_edges = await bench.count_sclk_rising_edges(span)
+
+    assert clk1_edges == clk2_edges, (
+        f"CLK1 paused during a record that only fills the FIFO to "
+        f"{FIFO_DEPTH}: {clk1_edges} CLK1 edges vs {clk2_edges} CLK2 edges, a "
+        f"deficit of {clk2_edges - clk1_edges} bits "
+        f"({(clk2_edges - clk1_edges) / BITS_PER_BYTE:.2f} byte times). Section "
+        "6 pauses only before a *next* payload byte, and an exact fill has none")
+
+    assert await bench.drain_miso(), "the record did not clock out"
     assert bench.rx_level(0) == FIFO_DEPTH, (
         f"level {bench.rx_level(0)}, expected an exact fill of {FIFO_DEPTH}")
-    assert await bench.pop_rx(0, FIFO_DEPTH) == payload, (
-        "an exactly-filling record was corrupted by a spurious pause")
+    assert await bench.pop_rx(0, FIFO_DEPTH) == payload, "payload corrupted"
     assert bench.nack_count(0) == 0, "an exact fill produced a NACK"
 
 
@@ -1583,16 +1716,40 @@ async def test_cfg01_config_changes_mid_run_are_ignored(dut):
 
     running_divider = SCLK_DIVIDERS[bench.sclk_sel]
 
-    # Ask for the slowest divider while running; it must be ignored.
+    # Ask for a different value of all three latched fields while running.
     dut.cfg_sclk_sel.value = len(SCLK_DIVIDERS) - 1
     dut.cfg_miso_dly.value = MISO_DLY_MAX
     dut.cfg_mode.value = MODE_PULL
     await bench.cycles(running_divider)
 
+    # 1. sclk_sel: the divider must not change.
     high, low = await bench.measure_sclk_phases()
     assert high + low == running_divider, (
         f"period {high + low} clk cycles, expected {running_divider}: the "
         "divider changed while the link was running")
+
+    # 2. miso_dly: sampling must stay where it was, so a record still arrives
+    #    intact. A leaked delay shifts the sample point and corrupts the byte.
+    payload = [0x5A, 0xA5, 0x3C]
+    await bench.send(make_record(sm=0, seq=0, payload=payload))
+    assert await bench.pop_rx(0, len(payload)) == payload, (
+        "a record was corrupted after cfg_miso_dly changed mid-run: the sample "
+        "delay is not latched")
+
+    # 3. mode: the link must still behave as mode 0, which section 5 makes
+    #    observable - a full FIFO drops and NACKs, where mode 1 would pause
+    #    CLK1 and lose nothing. This is the only one of the three whose leak
+    #    changes behaviour rather than timing.
+    code, overflow = code_at_least(FIFO_DEPTH + 1)
+    over = [(0x60 + i) & 0xFF for i in range(overflow)]
+    await bench.send(make_record(sm=0, seq=len(payload), payload=over, code=code))
+
+    assert bench.nack_count(0) == 1, (
+        f"nack count {bench.nack_count(0)}, expected 1: an overflowing record "
+        "must drop and NACK in mode 0. If the link paused instead, cfg_mode "
+        "leaked through while running")
+    assert bench.rx_level(0) == FIFO_DEPTH, (
+        f"level {bench.rx_level(0)}, expected {FIFO_DEPTH}")
 
 
 @cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
@@ -1846,20 +2003,40 @@ async def test_rst10_link_disable_mid_record_returns_parser_to_wait(dut):
 
 
 @cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps",
-             expect_fail=True)
+             expect_error=SpecNotImplemented)
 async def test_sts01_hdr_err_counts_saturates_and_clears(dut):
-    """STS-01 (expected fail): st_hdr_err counts, saturates at 255 and clears.
+    """STS-01 (gap register 1): st_hdr_err counts and clr_hdr_err clears it.
+
+    Section 2.6: st_hdr_err is the "MISO format-error count. Saturates at 255;
+    does not wrap." Section 2.5: clr_hdr_err is a "single-cycle pulse; clears
+    st_hdr_err."
 
     Unimplemented: pem_link_rx.sv:85-86 ties st_hdr_err to 0 and clr_hdr_err is
-    never read inside pem_link_rx. Remove ``expect_fail`` once the counter lands.
+    never read inside pem_link_rx.
+
+    Saturation at HDR_ERR_COUNT_MAX is not exercised here: reaching 255 needs
+    255 bad bytes, which is a long run to spend on a counter that does not yet
+    exist. It belongs in this test once the counter lands.
     """
     bench = await setup(dut)
 
+    control = [0xE1, 0xE2]
+    await bench.send(make_record(sm=0, seq=0, payload=control))
+    assert await bench.pop_rx(0, len(control)) == control, (
+        "positive control failed: a valid record was not received, so this "
+        "test cannot say anything about st_hdr_err")
+    assert bench.hdr_err() == 0, (
+        f"st_hdr_err = {bench.hdr_err()} before any bad byte was sent")
+
     bad_bytes = 3
     await bench.send([0x01] * bad_bytes)
-    assert bench.hdr_err() == bad_bytes, (
-        f"st_hdr_err = {bench.hdr_err()}, expected {bad_bytes}")
+    if bench.hdr_err() != bad_bytes:
+        raise SpecNotImplemented(
+            f"st_hdr_err = {bench.hdr_err()}, expected {bad_bytes} after "
+            f"{bad_bytes} non-header bytes (section 2.6)")
 
+    # Only reachable once the counter exists; kept so the clear is covered the
+    # moment it does.
     await bench.pulse_clr_hdr_err()
     assert bench.hdr_err() == 0, (
         f"st_hdr_err = {bench.hdr_err()} after clr_hdr_err, expected 0")
