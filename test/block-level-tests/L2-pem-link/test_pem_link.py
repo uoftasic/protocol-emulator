@@ -2473,3 +2473,602 @@ async def test_sts03_rx_valid_tracks_the_level(dut):
 
     assert bench.rx_level(0) == 0, "FIFO 0 did not empty"
     assert not bench.rx_valid(0), "rx_valid still high with an empty FIFO"
+
+
+# ---------------------------------------------------------------------------
+# Deep interaction chains
+#
+# Everything above drives one behaviour at a time. These cases chain several
+# documented behaviours so that state left by one must be correct for the next
+# to work: partial overlaps against an advanced E[s], the exact position of a
+# mid-record drop, the NACK latch surviving a flush, and the mode-1 prediction
+# meeting a record it then discards. A single-behaviour test cannot see an
+# error in how two of them compose.
+# ---------------------------------------------------------------------------
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_seq08_partial_overlap_is_dropped_whole(dut):
+    """SEQ-08: a record that partly overlaps accepted bytes is dropped entirely.
+
+    Section 4.5 rule 2: "diff = 128-255 - retransmission of bytes already
+    accepted: drop the whole record silently." Section 4.7: "Records that
+    overlap already accepted bytes are dropped silently, so the stream
+    resynchronizes on the first record whose SEQ equals E[s]."
+
+    The hard case is a *partial* overlap: with E[0] = 4, a record at SEQ 2
+    carrying 4 bytes covers positions 2-5, of which 2 and 3 are already
+    accepted and 4 and 5 are new. "Drop the whole record" and "resynchronizes
+    on the first record whose SEQ equals E[s]" both require all four to be
+    discarded. An implementation that salvaged the non-overlapping tail would
+    write positions 4 and 5 and still look locally sensible, so this is the
+    case that separates the specified behaviour from a plausible alternative.
+    """
+    bench = await setup(dut)
+
+    first = [0x11, 0x12, 0x13, 0x14]
+    await bench.send(make_record(sm=0, seq=0, payload=first))
+    assert bench.rx_level(0) == len(first), (
+        f"level {bench.rx_level(0)}, expected {len(first)} before the overlap")
+
+    # E[0] is now 4. SEQ 2 gives diff = (2 - 4) mod 256 = 254, a retransmission.
+    overlap = [0x21, 0x22, 0x23, 0x24]
+    assert seq_diff(2, len(first)) > SEQ_DIFF_AHEAD_MAX, (
+        "the test's own arithmetic is wrong: SEQ 2 against E[0]=4 must classify "
+        "as a retransmission")
+    await bench.send(make_record(sm=0, seq=2, payload=overlap))
+
+    assert bench.rx_level(0) == len(first), (
+        f"level {bench.rx_level(0)}, expected {len(first)}: a partly "
+        "overlapping record must be dropped whole, not salvaged from the first "
+        "byte past E[s]")
+    assert bench.nack_count(0) == 0, (
+        "a retransmission raised a NACK; section 4.5 rule 2 drops it silently")
+
+    # The stream must resynchronize on the record whose SEQ equals E[s].
+    resync = [0x31, 0x32]
+    await bench.send(make_record(sm=0, seq=len(first), payload=resync))
+    got = await bench.pop_rx(0, len(first) + len(resync))
+    assert got == first + resync, (
+        f"stream contents {got}, expected {first + resync}: the overlap leaked "
+        "bytes into the FIFO")
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_seq10_drop_position_is_exact_mid_record(dut):
+    """SEQ-10: after a mode-0 overflow, E[s] is the first dropped position.
+
+    Section 5: "if RX FIFO[s] is full when a payload byte of an accepted record
+    arrives, that byte and the rest of the record are dropped ... E[s] stays at
+    the first dropped byte, so the NACK tells the MCU exactly where to resume."
+
+    Checked where the arithmetic can actually be wrong: the FIFO starts
+    part-full, so the drop happens in the middle of a long record and the
+    reported position is neither the record's start nor a round number. With 3
+    bytes already held, a 12-byte record at SEQ 3 has 5 bytes accepted
+    (filling 8) and the 6th dropped, so E[0] must be 3 + 5 = 8.
+
+    An off-by-one here is silent but corrupting: the MCU resumes at the wrong
+    offset and every later record is rejected as an overlap or a gap.
+    """
+    bench = LinkBench(dut, mode=MODE_PREDICTIVE)
+    await bench.reset()
+    await bench.start_link()
+
+    prefill = [0x41, 0x42, 0x43]
+    await bench.send(make_record(sm=0, seq=0, payload=prefill))
+    assert bench.rx_level(0) == len(prefill), "prefill did not land"
+
+    headroom = FIFO_DEPTH - len(prefill)              # 5 bytes
+    code, length = code_at_least(FIFO_DEPTH + 1)      # 12-byte payload
+    assert length > headroom, "the record must outlast the headroom"
+    big = [(0x50 + i) & 0xFF for i in range(length)]
+    await bench.send(make_record(sm=0, seq=len(prefill), payload=big, code=code))
+
+    # Section 5: exactly the bytes that fit are accepted.
+    assert bench.rx_level(0) == FIFO_DEPTH, (
+        f"level {bench.rx_level(0)}, expected {FIFO_DEPTH}: the record should "
+        f"fill the FIFO with {headroom} bytes before the drop")
+
+    expected_position = len(prefill) + headroom       # 8
+    reported = bench.find_nack(0)
+    assert reported is not None, (
+        "no NACK was sent after a mode-0 overflow; section 5 requires one")
+    assert reported == expected_position, (
+        f"the NACK reported E[0] = {reported}, expected {expected_position}: "
+        f"{len(prefill)} bytes were already held and {headroom} more fit, so "
+        "the first dropped byte is at that position")
+
+    # The MCU resumes exactly there, and the data must be contiguous.
+    popped = await bench.pop_rx(0, FIFO_DEPTH)
+    assert popped == (prefill + big)[:FIFO_DEPTH], (
+        f"FIFO contents {popped} are not the first {FIFO_DEPTH} stream bytes")
+
+    resume = big[headroom:headroom + 2]
+    await bench.send(make_record(sm=0, seq=expected_position, payload=resume))
+    assert await bench.pop_rx(0, len(resume)) == resume, (
+        f"a record resent at the reported position {expected_position} was not "
+        "accepted, so the position was wrong")
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_seq11_nack_rearms_after_an_overflow_drop(dut):
+    """SEQ-11: nack_sent set by an overflow clears on the next accepted byte.
+
+    Section 4.7: nack_sent "is set together with NACK pending and cleared each
+    time a payload byte is accepted for that SM", and section 5 sets it on a
+    FIFO-full drop as well as on a sequence gap.
+
+    So the latch must behave identically whichever event set it. This chains
+    the overflow path into the re-arm path: overflow -> NACK -> drain -> accept
+    -> gap -> a second NACK. If the latch were only cleared on the gap path, the
+    second NACK would never be sent and the link would wedge after one overflow.
+    """
+    bench = LinkBench(dut, mode=MODE_PREDICTIVE)
+    await bench.reset()
+    await bench.start_link()
+
+    code, length = code_at_least(FIFO_DEPTH + 1)
+    big = [(0x60 + i) & 0xFF for i in range(length)]
+    await bench.send(make_record(sm=0, seq=0, payload=big, code=code))
+    assert bench.nack_count(0) == 1, (
+        f"nack count {bench.nack_count(0)}, expected 1 after an overflow drop")
+
+    # Drain so there is room, then feed the position the NACK asked for.
+    await bench.pop_rx(0, FIFO_DEPTH)
+    resume = [0x71, 0x72]
+    await bench.send(make_record(sm=0, seq=FIFO_DEPTH, payload=resume))
+    assert await bench.pop_rx(0, len(resume)) == resume, (
+        "the resumed record was not accepted, so nack_sent cannot be re-armed")
+
+    # An accepted byte must have cleared the latch, so a fresh gap NACKs again.
+    gap_seq = (FIFO_DEPTH + len(resume) + 40) % SEQ_MODULUS
+    await bench.send(make_record(sm=0, seq=gap_seq, payload=[0x81, 0x82]))
+    assert bench.nack_count(0) == 2, (
+        f"nack count {bench.nack_count(0)}, expected 2: nack_sent did not clear "
+        "on the accepted byte, so the gap after an overflow raised no NACK")
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_rst11_link_stop_clears_the_nack_latch(dut):
+    """RST-11: a link stop clears nack_sent, so the next gap NACKs again.
+
+    Section 4.2 step 4: "All FIFOs are flushed, and every SM's link state (E,
+    C, last-reported value, pending flags) is cleared." nack_sent is one of
+    those pending flags (section 4.7 names it as the per-SM latch).
+
+    The chain matters: raise a gap NACK, stop, restart, then raise another gap.
+    If the stop left nack_sent set, the second gap raises no NACK and the MCU
+    is never told to resend - a silent wedge that only shows up after a
+    re-alignment, which section 4.2 step 5 makes a routine operation.
+
+    st_nack_cnt itself is *not* cleared by a stop: section 2.5 clears it only
+    with clr_nack, so the count accumulates across the restart.
+    """
+    bench = await setup(dut)
+
+    await bench.send(make_record(sm=0, seq=30, payload=[0x91, 0x92]))
+    assert bench.nack_count(0) == 1, (
+        f"nack count {bench.nack_count(0)}, expected 1 after the first gap")
+
+    await bench.stop_link()
+    await bench.start_link()
+
+    # E[0] is cleared, so position 0 is accepted again.
+    fresh = [0xA1, 0xA2]
+    await bench.send(make_record(sm=0, seq=0, payload=fresh))
+    assert await bench.pop_rx(0, len(fresh)) == fresh, (
+        "a record at position 0 was not accepted after the restart, so E[0] was "
+        "not cleared by the stop")
+
+    # And a new gap must raise a new NACK.
+    await bench.send(make_record(sm=0, seq=70, payload=[0xB1, 0xB2]))
+    assert bench.nack_count(0) == 2, (
+        f"nack count {bench.nack_count(0)}, expected 2: the stop did not clear "
+        "nack_sent, so the gap after the restart raised no NACK")
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_buf11_dropped_record_pauses_at_most_once(dut):
+    """BUF-11: in mode 1 a dropped record causes at most one CLK1 pause.
+
+    Section 6, pause rule: "a record that is dropped can cause at most one
+    pause, before its first payload byte." Section 3.4 explains why one is
+    unavoidable: when the prediction is made during the SEQ byte "the SEQ vs
+    E[s] result is not known yet, so the record is assumed accepted" - so a
+    full FIFO forces a pause before the first payload byte of a record that
+    turns out to be dropped. Once the record is known to be dropped, its bytes
+    are not written to the FIFO, so nothing may pause again.
+
+    This is the composition of two separately-correct behaviours: the mode-1
+    prediction and the mode-0-style gap drop. With the FIFO full and an
+    out-of-order record arriving, an implementation that kept CLK1 held because
+    the FIFO is still full - rather than because the next byte will be written -
+    would stall the link forever with no SM able to release it: the bytes being
+    held back belong to a record that is being discarded. Nothing in the suite
+    so far could reach that state.
+    """
+    bench = LinkBench(dut, mode=MODE_PULL)
+    await bench.reset()
+    await bench.start_link()
+
+    # Fill RX FIFO 0 exactly, which section 6 says completes without a pause.
+    full = [(0xC0 + i) & 0xFF for i in range(FIFO_DEPTH)]
+    await bench.send(make_record(sm=0, seq=0, payload=full))
+    assert bench.rx_level(0) == FIFO_DEPTH, (
+        f"level {bench.rx_level(0)}, expected a full FIFO of {FIFO_DEPTH}")
+
+    # Now an out-of-order record for the same SM: section 4.5 rule 2 drops it.
+    code, length = code_at_least(FIFO_DEPTH)
+    ahead = [(0xD0 + i) & 0xFF for i in range(length)]
+    gap_seq = (FIFO_DEPTH + 50) % SEQ_MODULUS
+    assert 0 < seq_diff(gap_seq, FIFO_DEPTH) <= SEQ_DIFF_AHEAD_MAX, (
+        "the test's own arithmetic is wrong: this SEQ must classify as a gap")
+    bench.queue_bytes(make_record(sm=0, seq=gap_seq, payload=ahead, code=code))
+
+    # The whole record must clock through *without any SM popping a byte*. The
+    # FIFO stays full throughout, so a drained stream proves the prediction
+    # stopped holding CLK1 once the record was known to be dropped.
+    drained = await bench.drain_miso()
+    assert drained, (
+        f"the link stalled with {bench.miso_bytes_pending} bytes of a *dropped* "
+        f"record left and RX FIFO 0 full at {bench.rx_level(0)}. Section 6 "
+        "allows at most one pause before a dropped record's first payload byte; "
+        "holding CLK1 for the rest of it cannot be released by any SM, because "
+        "those bytes are never written to a FIFO")
+
+    assert bench.rx_level(0) == FIFO_DEPTH, (
+        f"level {bench.rx_level(0)}, expected {FIFO_DEPTH}: a dropped record "
+        "must not be written")
+    assert bench.nack_count(0) == 1, (
+        f"nack count {bench.nack_count(0)}, expected 1: section 6 keeps NACK on "
+        "sequence gaps in mode 1")
+    assert bench.find_nack(0) == FIFO_DEPTH, (
+        f"the NACK reported E[0] = {bench.find_nack(0)}, expected {FIFO_DEPTH}")
+
+    # The link must still work: drain the FIFO and resume at the reported spot.
+    assert await bench.pop_rx(0, FIFO_DEPTH) == full, "the held data was corrupted"
+    resume = [0xE1, 0xE2]
+    await bench.send(make_record(sm=0, seq=FIFO_DEPTH, payload=resume))
+    assert await bench.pop_rx(0, len(resume)) == resume, (
+        "the link did not recover after a dropped record met a full FIFO")
+
+
+@cocotb.test(timeout_time=timeout_ps(SWEEP_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_seq12_diff_classes_across_the_modulus_wrap(dut):
+    """SEQ-12: the diff classes hold when the subtraction wraps past 0.
+
+    Section 4.5 rule 2 defines "diff = (SEQ - E[s]) mod 256" and classifies
+    0 / 1-127 / 128-255. SEQ-02 checks those boundaries, but only ever from
+    E[s] = 0, where (SEQ - 0) mod 256 is just SEQ and nothing wraps.
+
+    This drives E[s] to a non-zero position first, so the same boundary diffs
+    are produced by subtractions that genuinely cross the modulus: with
+    E[0] = 200, diff 127 is SEQ 71 and diff 128 is SEQ 72, both numerically
+    *below* E[s]. The 127/128 split is where an implementation that compared
+    magnitudes, or tested the wrong bit of the difference, diverges from the
+    specification while still looking right at E[s] = 0.
+
+    Several starting positions are swept, including ones straddling the wrap.
+    """
+    payload = [0xE0, 0xE1]
+    boundaries = (0, 1, SEQ_DIFF_AHEAD_MAX, SEQ_DIFF_AHEAD_MAX + 1,
+                  SEQ_MODULUS - 1)
+
+    for start in (3, 128, 200, 255):
+        for diff in boundaries:
+            bench = await setup(dut)
+
+            # Advance E[0] to `start` using accepted records, so the compare
+            # below is made against a non-zero expected position.
+            advanced = 0
+            while advanced < start:
+                chunk = min(FIFO_DEPTH, start - advanced)
+                data = [(advanced + i) & 0xFF for i in range(chunk)]
+                await bench.send(make_record(sm=0, seq=advanced, payload=data))
+                assert bench.rx_level(0) == chunk, (
+                    f"start={start}: advancing E[0] stalled at {advanced}")
+                assert await bench.pop_rx(0, chunk) == data, (
+                    f"start={start}: data corrupted while advancing E[0]")
+                advanced += chunk
+
+            seq = (start + diff) % SEQ_MODULUS
+            assert seq_diff(seq, start % SEQ_MODULUS) == diff, (
+                "the test's own arithmetic is wrong")
+
+            accepted = diff == 0
+            expects_nack = 1 <= diff <= SEQ_DIFF_AHEAD_MAX
+            where = f"E[0]={start % SEQ_MODULUS}, SEQ={seq}, diff={diff}"
+
+            await bench.send(make_record(sm=0, seq=seq, payload=payload))
+
+            assert bench.rx_level(0) == (len(payload) if accepted else 0), (
+                f"{where}: level {bench.rx_level(0)}, expected "
+                f"{len(payload) if accepted else 0}. Section 4.5 rule 2 "
+                f"classifies diff {diff} as "
+                f"{'accept' if accepted else 'drop'}")
+            assert bench.nack_count(0) == (1 if expects_nack else 0), (
+                f"{where}: nack count {bench.nack_count(0)}, expected "
+                f"{1 if expects_nack else 0}. Section 4.5 rule 2 NACKs only "
+                "diff 1-127, the MCU-is-ahead class")
+
+            if expects_nack:
+                reported = bench.find_nack(0)
+                assert reported == start % SEQ_MODULUS, (
+                    f"{where}: the NACK reported E[0] = {reported}, expected "
+                    f"{start % SEQ_MODULUS}; a dropped record must not advance "
+                    "E[s]")
+
+            await bench.stop_link()
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_buf12_full_fifo_does_not_pause_another_sms_record(dut):
+    """BUF-12: a full RX FIFO[0] must not pause a record destined for SM 1.
+
+    Section 3.4: clk1_hold is set when byte n+1 "will be a payload byte written
+    to RX FIFO[s], and RX FIFO[s] level ... is >= 8" - where s is the SM the
+    byte belongs to, not any SM. CLK1 is a single shared clock, so the
+    prediction must select the destination FIFO's level.
+
+    An implementation that paused whenever *any* FIFO were full would deadlock
+    a multi-SM link exactly as section 5 describes it being used: one SM
+    halted with a full FIFO would stop every other SM's traffic, and no SM
+    could clear it. Nothing above drives two SMs with asymmetric occupancy.
+    """
+    if N < 2:
+        raise cocotb.result.TestSkip("needs at least two SMs")
+
+    bench = LinkBench(dut, mode=MODE_PULL)
+    await bench.reset()
+    await bench.start_link()
+
+    # SM 0 full and left that way: no pop releases it during this test.
+    full = [(0xF0 + i) & 0xFF for i in range(FIFO_DEPTH)]
+    await bench.send(make_record(sm=0, seq=0, payload=full))
+    assert bench.rx_level(0) == FIFO_DEPTH, (
+        f"level {bench.rx_level(0)}, expected SM 0 full at {FIFO_DEPTH}")
+
+    # A record for SM 1, whose FIFO is empty, must clock straight through with
+    # no pause at all.
+    other = [0x01, 0x02, 0x03]
+    record = make_record(sm=1, seq=0, payload=other)
+    bench.queue_bytes(record)
+
+    span = (len(record) + 1) * bench.byte_cycles
+    clk1_edges, clk2_edges = await bench.count_sclk_rising_edges(span)
+    assert clk1_edges == clk2_edges, (
+        f"CLK1 paused for a record destined for SM 1 while only SM 0's FIFO was "
+        f"full: {clk1_edges} CLK1 edges vs {clk2_edges} CLK2 edges, a deficit "
+        f"of {clk2_edges - clk1_edges} bits. Section 3.4 predicts against RX "
+        "FIFO[s] for the destination s, not against any full FIFO")
+
+    assert await bench.drain_miso(), "SM 1's record did not clock out"
+    assert bench.rx_level(1) == len(other), (
+        f"SM 1 level {bench.rx_level(1)}, expected {len(other)}")
+    assert await bench.pop_rx(1, len(other)) == other, "SM 1's payload corrupted"
+    assert bench.rx_level(0) == FIFO_DEPTH, (
+        f"SM 0 level changed to {bench.rx_level(0)}: its data must be untouched")
+    assert all(bench.nack_count(sm) == 0 for sm in range(N)), (
+        "a NACK was raised while mode 1 should have lost nothing")
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_buf13_repeated_pause_resume_across_a_long_record(dut):
+    """BUF-13: a 32-byte record crosses an 8-byte FIFO over repeated pauses.
+
+    Section 4.4 allows a 32-byte payload (code 11) and section 2.1 fixes the
+    FIFO at 8, so one record can require the pause-and-resume cycle to work
+    four times over. Section 6 requires no data loss and no NACK throughout.
+
+    Every other mode-1 case here pauses once. This is the chain: pause, pop,
+    resume, refill, pause again, with the parser holding a payload countdown
+    across each stall. A prediction that is correct once but loses its place
+    after a resume - an off-by-one in the remaining-length counter, or a stale
+    hold - shows up here and nowhere else.
+    """
+    bench = LinkBench(dut, mode=MODE_PULL)
+    await bench.reset()
+    await bench.start_link()
+
+    code = max(PAYLOAD_LEN_BY_CODE, key=PAYLOAD_LEN_BY_CODE.get)
+    length = PAYLOAD_LEN_BY_CODE[code]
+    assert length > FIFO_DEPTH * 2, (
+        f"length code {code} gives {length} bytes, too short to force repeated "
+        "pauses")
+
+    payload = [(i * 7 + 1) & 0xFF for i in range(length)]
+    bench.queue_bytes(make_record(sm=0, seq=0, payload=payload, code=code))
+
+    received = []
+    fills = 0
+    # Bounded by construction: every iteration consumes at least one byte, so
+    # the loop cannot run more times than the record has bytes.
+    for _ in range(length):
+        if len(received) >= length:
+            break
+        # Let the FIFO fill before popping. Draining on every available byte
+        # would keep the level low and never provoke a stall, which is the
+        # whole subject here.
+        target = min(FIFO_DEPTH, length - len(received))
+        await bench.expect_until(
+            lambda t=target: bench.rx_level(0) >= t,
+            bench.byte_cycles * (FIFO_DEPTH + 3),
+            f"RX FIFO 0 to reach {target} bytes of the long record")
+        if bench.rx_level(0) == FIFO_DEPTH:
+            fills += 1
+        received += await bench.pop_rx(0, target)
+
+    assert received == payload, (
+        f"data lost or reordered across repeated pauses: received "
+        f"{len(received)} of {length} bytes; first mismatch at index "
+        f"{next((i for i, (a, b) in enumerate(zip(received, payload)) if a != b), len(received))}")
+    assert fills >= length // FIFO_DEPTH - 1, (
+        f"the FIFO reached full only {fills} time(s) for a {length}-byte record "
+        f"through a {FIFO_DEPTH}-byte FIFO; the pause-and-resume cycle was not "
+        "exercised repeatedly, so this test proves less than it claims")
+    assert bench.nack_count(0) == 0, (
+        f"nack count {bench.nack_count(0)}: section 6 loses no data in mode 1")
+    assert bench.hdr_err() == 0, "a long record incremented st_hdr_err"
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_frm09_header_shaped_seq_byte_is_a_seq_byte(dut):
+    """FRM-09: a SEQ byte in 0x80-0xBF is a position, not a header.
+
+    Section 4.5 gives the record as header, SEQ, payload, and the SEQ byte as
+    the "Position of the first payload byte ... modulo 256" - any of the 256
+    values, with no exclusions. Positions 0x80-0xBF therefore appear as SEQ
+    bytes in normal operation, and they are exactly the values rule 1 matches
+    as a header when the parser is waiting for one.
+
+    FRM-06 covers header-shaped *payload* bytes. This covers the SEQ byte,
+    which is parsed in a different state. A parser that re-tested the header
+    pattern after the header - rather than unconditionally consuming one byte
+    as SEQ - would restart framing here and lose the record.
+
+    E[0] is advanced to the header-shaped position first, so the record is
+    the accepted case and the effect is visible as data rather than a drop.
+    """
+    bench = await setup(dut)
+
+    # A header-shaped byte needs the 10 prefix *and* a non-reserved length code
+    # (section 4.5 rule 1), so the low nibble must be < 12. Code 7 gives 0x87.
+    target = make_header(sm=0, code=7)
+    assert is_header_byte(target), "the chosen SEQ value is not header-shaped"
+
+    # Advance E[0] to `target` so a record at that SEQ is accepted.
+    advanced = 0
+    while advanced < target:
+        chunk = min(FIFO_DEPTH, target - advanced)
+        data = [(advanced + i) & 0xFF for i in range(chunk)]
+        await bench.send(make_record(sm=0, seq=advanced, payload=data))
+        assert bench.rx_level(0) == chunk, (
+            f"advancing E[0] stalled at {advanced}")
+        assert await bench.pop_rx(0, chunk) == data, "data corrupted while advancing"
+        advanced += chunk
+
+    payload = [0x11, 0x22, 0x33]
+    await bench.send(make_record(sm=0, seq=target, payload=payload))
+
+    assert bench.rx_level(0) == len(payload), (
+        f"level {bench.rx_level(0)}, expected {len(payload)}: a SEQ byte of "
+        f"0x{target:02X} is a stream position, not a new header")
+    assert await bench.pop_rx(0, len(payload)) == payload, "payload corrupted"
+    assert bench.hdr_err() == 0, (
+        f"st_hdr_err = {bench.hdr_err()}: a header-shaped SEQ byte is not a "
+        "format error")
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_frm10_dropped_record_is_skipped_by_length_not_content(dut):
+    """FRM-10: a dropped record is skipped by its length code, not re-parsed.
+
+    Section 4.5 rule 2 drops a whole record on a sequence mismatch, and
+    section 7 states the mechanism for a discarded record: "the rest of that
+    record is still counted by its length code but discarded ... The parser
+    then waits for the next header."
+
+    So while skipping, the parser must count bytes and ignore their values. If
+    it instead watched for the header pattern, a header-shaped byte inside the
+    discarded payload would resynchronise it mid-record: the remaining bytes
+    would be read as a header, a SEQ and a payload, and garbage would be
+    written to a FIFO at a position the MCU never sent.
+
+    FRM-06 covers header-shaped bytes in an *accepted* record, where the parser
+    is in its payload state. This covers the skip state, which no case above
+    reaches with header-shaped content.
+    """
+    bench = await setup(dut)
+
+    # A payload made entirely of bytes that are valid headers for SM 0, one of
+    # which would claim a length long enough to run past the record's end.
+    poison = [make_header(sm=0, code=c) for c in (7, 0, 3, 1, 7, 2)]
+    assert all(is_header_byte(b) for b in poison), "poison payload is not header-shaped"
+
+    code, length = code_for_payload_len(len(poison)), len(poison)
+    gap_seq = 40
+    assert 0 < seq_diff(gap_seq, 0) <= SEQ_DIFF_AHEAD_MAX, (
+        "the test's own arithmetic is wrong: this SEQ must classify as a gap")
+    await bench.send(make_record(sm=0, seq=gap_seq, payload=poison, code=code))
+
+    # Section 4.5 rule 2: nothing written, one NACK, E[0] unmoved.
+    assert bench.all_rx_levels() == [0] * N, (
+        f"levels {bench.all_rx_levels()}, expected all zero: a dropped record's "
+        "header-shaped payload bytes were parsed as records")
+    assert bench.nack_count(0) == 1, (
+        f"nack count {bench.nack_count(0)}, expected 1 for the gap")
+    assert bench.find_nack(0) == 0, (
+        f"the NACK reported E[0] = {bench.find_nack(0)}, expected 0")
+
+    # The parser must be waiting for a header at exactly the right byte, so the
+    # very next record parses normally. If it had resynchronised mid-skip it
+    # would now be mid-record and misframe this one.
+    good = [0x5A, 0x5B]
+    await bench.send(make_record(sm=0, seq=0, payload=good))
+    assert bench.rx_level(0) == len(good), (
+        f"level {bench.rx_level(0)}, expected {len(good)}: the parser did not "
+        "resume at the byte after the skipped record")
+    assert await bench.pop_rx(0, len(good)) == good, "the next record was misframed"
+    assert bench.hdr_err() == 0, (
+        f"st_hdr_err = {bench.hdr_err()}: skipping a record is not a format error")
+
+
+@cocotb.test(timeout_time=timeout_ps(SWEEP_TIMEOUT_CYCLES * 4), timeout_unit="ps")
+async def test_sts04_nack_count_saturates_at_255(dut):
+    """STS-04: st_nack_cnt[s] saturates at 255 and does not wrap.
+
+    Section 2.6: st_nack_cnt is "NACKs sent per SM. Saturating." - and for the
+    neighbouring counter it spells out the consequence: "Saturates at 255; does
+    not wrap."
+
+    A counter that wrapped would read 0 after 256 NACKs, telling the CSR the
+    link is healthy at the exact moment it is worst. Reaching the limit needs
+    NACK_COUNT_MAX gaps, each separated by an accepted byte to clear nack_sent
+    (section 4.7), so this is the longest case in the file; it is the only way
+    to observe the saturation the specification promises.
+    """
+    bench = await setup(dut)
+
+    position = 0
+    for i in range(NACK_COUNT_MAX + 4):
+        # A gap raises at most one NACK (section 4.7 nack_sent).
+        gap_seq = (position + 64) % SEQ_MODULUS
+        if seq_diff(gap_seq, position) == 0:
+            gap_seq = (position + 65) % SEQ_MODULUS
+        await bench.send(make_record(sm=0, seq=gap_seq, payload=[0x01]))
+
+        # An accepted byte clears nack_sent so the next gap can NACK again.
+        await bench.send(make_record(sm=0, seq=position, payload=[i & 0xFF]))
+        await bench.pop_rx(0, 1)
+        position = (position + 1) % SEQ_MODULUS
+
+        count = bench.nack_count(0)
+        assert count <= NACK_COUNT_MAX, (
+            f"after {i + 1} gaps st_nack_cnt[0] = {count}, which exceeds the "
+            f"{NACK_COUNT_MAX} maximum of an 8-bit saturating counter")
+        if count == NACK_COUNT_MAX:
+            break
+
+    assert bench.nack_count(0) == NACK_COUNT_MAX, (
+        f"st_nack_cnt[0] reached only {bench.nack_count(0)} after "
+        f"{NACK_COUNT_MAX + 4} gaps, expected {NACK_COUNT_MAX}; the counter is "
+        "not counting every NACK")
+
+    # Four more gaps at the limit: it must stay pinned, not wrap to 0.
+    for extra in range(4):
+        gap_seq = (position + 64) % SEQ_MODULUS
+        await bench.send(make_record(sm=0, seq=gap_seq, payload=[0x01]))
+        await bench.send(make_record(sm=0, seq=position, payload=[0xFF]))
+        await bench.pop_rx(0, 1)
+        position = (position + 1) % SEQ_MODULUS
+        assert bench.nack_count(0) == NACK_COUNT_MAX, (
+            f"st_nack_cnt[0] = {bench.nack_count(0)} after {extra + 1} further "
+            f"NACKs at the limit, expected it pinned at {NACK_COUNT_MAX}: "
+            "section 2.6 saturates and does not wrap")
+
+    # clr_nack must still work from the saturated state (section 2.5).
+    await bench.pulse_clr_nack(0)
+    assert bench.nack_count(0) == 0, (
+        f"st_nack_cnt[0] = {bench.nack_count(0)} after clr_nack from the "
+        "saturated value, expected 0")
