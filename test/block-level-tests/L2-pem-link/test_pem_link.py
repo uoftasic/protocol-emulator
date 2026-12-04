@@ -1709,8 +1709,14 @@ async def test_cfg01_config_changes_mid_run_are_ignored(dut):
     Section 2.5: cfg_mode, cfg_sclk_sel and cfg_miso_dly "change bit timing,
     so they are latched on the rising edge of link_en", and for cfg_sclk_sel
     specifically "changes while running are ignored".
+
+    The starting mode is pinned rather than taken from the MODE environment
+    variable, because the mode check below asks for the *other* mode mid-run and
+    then looks for mode-0 behaviour. Inheriting the default made this test fail
+    under MODE=1, where pausing is correct and the leak it looks for is
+    indistinguishable from compliance.
     """
-    bench = LinkBench(dut, sclk_sel=0)
+    bench = LinkBench(dut, sclk_sel=0, mode=MODE_PREDICTIVE)
     await bench.reset()
     await bench.start_link()
 
@@ -2079,3 +2085,391 @@ async def test_sts_nack_count_clears_on_clr_nack(dut):
     await bench.pulse_clr_nack(0)
     assert bench.nack_count(0) == 0, (
         f"nack count {bench.nack_count(0)} after clr_nack, expected 0")
+
+
+# ---------------------------------------------------------------------------
+# Mode 1 liveness: the pause must end
+#
+# Section 6 proves CLK1 pauses (BUF-03). These cases ask the harder question
+# the existing suite never asks: does it ever resume? A design that pauses and
+# never releases satisfies "no data is dropped" while being useless, so each
+# case below pins a documented exit path and bounds the wait.
+# ---------------------------------------------------------------------------
+
+
+async def fill_and_pause(bench, sm=0, seq=0, base=0x40):
+    """Drive a record that overfills RX FIFO[sm], leaving CLK1 paused.
+
+    Returns the payload queued. Section 6: "A record that exactly fills the
+    FIFO to 8 bytes pauses CLK1 before the next payload byte", so a record one
+    byte longer than the FIFO is the shortest that must pause.
+    """
+    code, length = code_at_least(FIFO_DEPTH + 1)
+    payload = [(base + i) & 0xFF for i in range(length)]
+    bench.queue_bytes(make_record(sm=sm, seq=seq, payload=payload, code=code))
+
+    await bench.expect_until(
+        lambda: bench.rx_level(sm) == FIFO_DEPTH,
+        (length + RECORD_OVERHEAD_BYTES * 2) * bench.byte_cycles,
+        f"RX FIFO {sm} to fill to {FIFO_DEPTH}")
+
+    # Confirm the pause is actually in force before testing how it ends.
+    paused = not await bench.wait_until(
+        lambda: bench.miso_bytes_pending == 0, bench.byte_cycles * 2,
+        "the stream to keep running")
+    assert paused, (
+        "no pause to release: the whole record was clocked in despite the FIFO "
+        "filling, so this test cannot observe a pause exit")
+    return payload
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_buf08_halted_sm_releases_pause_when_it_resumes(dut):
+    """BUF-08: a paused CLK1 restarts once the SM pulls a byte.
+
+    Section 6, Halted SM: "A halted SM stops pulling, its FIFO and link state
+    are preserved, and if its RX FIFO fills, CLK1 stays paused indefinitely. To
+    recover, either the SM resumes pulling (CLK1 restarts at the next byte
+    boundary once the FIFO has space)".
+
+    The bound is the spec's own: "at the next byte boundary", so one byte time
+    plus a margin. Anything longer is a hang, not a slow resume.
+    """
+    bench = LinkBench(dut, mode=MODE_PULL)
+    await bench.reset()
+    await bench.start_link()
+
+    payload = await fill_and_pause(bench)
+    pending_at_pause = bench.miso_bytes_pending
+
+    # The SM resumes: a single pop must be enough to release CLK1.
+    first = await bench.pop_rx(0, 1)
+
+    await bench.expect_until(
+        lambda: bench.miso_bytes_pending < pending_at_pause,
+        bench.byte_cycles * 2,
+        "CLK1 to restart at the next byte boundary after the SM pulled a byte")
+
+    # And the rest of the record must arrive intact: section 6 loses no data.
+    rest = await bench.pop_rx(0, FIFO_DEPTH)
+    assert await bench.drain_miso(), "the stream did not drain after resuming"
+    tail = await bench.pop_rx(0, len(payload) - FIFO_DEPTH - 1)
+
+    assert first + rest + tail == payload, (
+        f"data lost across the pause: got {first + rest + tail}, "
+        f"expected {payload}")
+    assert bench.nack_count(0) == 0, (
+        "mode 1 raised a NACK; section 6 pauses instead of dropping")
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_rst06_sm_rst_releases_a_mode1_pause(dut):
+    """RST-06: sm_rst during a CLK1 pause releases it and empties the FIFO.
+
+    Section 6, Halted SM: "or the MCU writes sm_rst[s] over UART, which empties
+    the FIFO and releases the pause (a half-received record is skipped, see
+    Per-SM reset)". Section 7: "In mode 1, a CLK1 pause for that record is
+    released, since RX FIFO[s] is now empty."
+
+    So after the reset: the FIFO is empty, the remainder of the record is
+    skipped rather than written, no NACK is raised (section 7), and the link is
+    usable again.
+    """
+    bench = LinkBench(dut, mode=MODE_PULL)
+    await bench.reset()
+    await bench.start_link()
+
+    await fill_and_pause(bench)
+    pending_at_pause = bench.miso_bytes_pending
+
+    await bench.pulse_sm_rst(0)
+
+    await bench.expect_until(
+        lambda: bench.miso_bytes_pending < pending_at_pause,
+        bench.byte_cycles * 3,
+        "CLK1 to restart after sm_rst emptied the FIFO")
+
+    assert await bench.drain_miso(), (
+        "the remainder of the record did not clock out after sm_rst; the pause "
+        "was not released")
+
+    # Section 7: the rest of the record is counted by its length code but
+    # discarded, so nothing is written and no NACK is raised.
+    assert bench.rx_level(0) == 0, (
+        f"level {bench.rx_level(0)} after sm_rst, expected 0: the remainder of "
+        "the record must be discarded, not written")
+    assert bench.nack_count(0) == 0, (
+        f"sm_rst raised a NACK ({bench.nack_count(0)}); section 7 forbids it")
+    assert bench.hdr_err() == 0, "sm_rst incremented st_hdr_err"
+
+    # The SM must be usable afterwards, restarting at position 0 (section 7).
+    recovery = [0x71, 0x72]
+    await bench.send(make_record(sm=0, seq=0, payload=recovery))
+    assert await bench.pop_rx(0, len(recovery)) == recovery, (
+        "SM 0 did not accept a fresh record at position 0 after sm_rst")
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_rst07_link_disable_during_a_pause_completes(dut):
+    """RST-07: clearing cfg_link_en while CLK1 is paused still stops the link.
+
+    Section 4.2 step 4: "When link_en is cleared, the byte in flight completes,
+    then the clocks stop. All FIFOs are flushed". Section 6 holds CLK1 low for
+    a whole byte while CLK2 keeps running, so a stop requested during a pause
+    has to resolve a byte that is deliberately not being clocked.
+
+    The specification gives no exemption for this case, so the ordinary bound
+    applies: one byte time plus the stop walk. A link that cannot stop while
+    paused is a hang reachable from a legal CSR write.
+    """
+    bench = LinkBench(dut, mode=MODE_PULL)
+    await bench.reset()
+    await bench.start_link()
+
+    await fill_and_pause(bench)
+
+    dut.cfg_link_en.value = 0
+
+    # Section 4.2 step 4 bounds the stop: the byte in flight completes, then the
+    # clocks stop. Allow exactly that before judging.
+    await bench.cycles(bench.byte_cycles + STOP_MARGIN_CYCLES)
+
+    # "Stopped" cannot be tested as "both pins read low": CLK2's own low phase
+    # reads low too, and a paused CLK1 is low the whole time, so that condition
+    # holds for half of every period of a perfectly healthy running clock.
+    # Absence of any rising edge over two full periods is the real test.
+    span = SCLK_DIVIDERS[bench.sclk_sel] * 2
+    clk1_edges, clk2_edges = await bench.count_sclk_rising_edges(span)
+    assert clk1_edges == 0 and clk2_edges == 0, (
+        f"an SCLK was still running {span} clk cycles after cfg_link_en fell "
+        f"during a CLK1 pause: {clk1_edges} CLK1 and {clk2_edges} CLK2 rising "
+        "edges, expected none. Section 4.2 step 4 requires the clocks to stop")
+    assert int(dut.sclk_tx.value) == 0 and int(dut.sclk_rx.value) == 0, (
+        "an SCLK is parked high after the link was disabled; section 4.2 step 1 "
+        "and step 4 both require them low")
+
+    # Section 4.2 step 4: all FIFOs are flushed by the stop.
+    assert bench.all_rx_levels() == [0] * N, (
+        f"levels {bench.all_rx_levels()} after the stop, expected all zero: "
+        "section 4.2 step 4 flushes all FIFOs")
+
+    # And the link must restart cleanly (section 4.2 step 4 re-entry).
+    await bench.start_link()
+    recovery = [0x81, 0x82]
+    await bench.send(make_record(sm=0, seq=0, payload=recovery))
+    assert await bench.pop_rx(0, len(recovery)) == recovery, (
+        "the link did not work after being stopped during a pause")
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_buf09_idle_bytes_never_pause_clk1(dut):
+    """BUF-09: a full RX FIFO does not pause CLK1 for idle bytes.
+
+    Section 6, pause rule: "Headers, SEQ bytes and idle bytes never cause a
+    pause". Section 3.4 gives the reason: clk1_hold is set only when byte n+1
+    "will be a payload byte written to RX FIFO[s]", and an idle byte is not.
+
+    So with RX FIFO 0 full to 8 and only idle bytes on the wire, CLK1 must keep
+    running. A conservative implementation that holds CLK1 whenever the FIFO is
+    full - ignoring what the next byte actually is - would starve the link.
+    """
+    bench = LinkBench(dut, mode=MODE_PULL)
+    await bench.reset()
+    await bench.start_link()
+
+    payload = [(0x90 + i) & 0xFF for i in range(FIFO_DEPTH)]
+    await bench.send(make_record(sm=0, seq=0, payload=payload))
+    assert bench.rx_level(0) == FIFO_DEPTH, (
+        f"level {bench.rx_level(0)}, expected a full FIFO of {FIFO_DEPTH} "
+        "before testing idle bytes")
+
+    # Idle bytes only, with the FIFO still full: CLK1 must not lose an edge.
+    idle_bytes = 4
+    bench.queue_idle(idle_bytes)
+    span = (idle_bytes + 1) * bench.byte_cycles
+    clk1_edges, clk2_edges = await bench.count_sclk_rising_edges(span)
+
+    assert clk1_edges == clk2_edges, (
+        f"CLK1 paused while only idle bytes were on the wire and RX FIFO 0 was "
+        f"full: {clk1_edges} CLK1 edges vs {clk2_edges} CLK2 edges, a deficit "
+        f"of {clk2_edges - clk1_edges} bits. Section 6: idle bytes never cause "
+        "a pause")
+    assert bench.rx_level(0) == FIFO_DEPTH, (
+        f"level changed to {bench.rx_level(0)}: idle bytes must not be written")
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_buf10_no_pause_below_the_starvation_bound(dut):
+    """BUF-10: CLK1 does not pause while the FIFO holds fewer than 7 bytes.
+
+    Section 3.4, Conservative pauses: "a pause requires at least 7 bytes in the
+    FIFO, so the SM is never starved." That is the bound the prediction rule is
+    designed to guarantee, and it is what makes a conservative pause harmless.
+
+    This drives records that keep the level at or below PAUSE_MIN_LEVEL - 1 and
+    requires CLK1 to run throughout. A prediction that paused earlier would
+    still lose no data, so only the clock counts can detect it.
+    """
+    bench = LinkBench(dut, mode=MODE_PULL)
+    await bench.reset()
+    await bench.start_link()
+
+    ceiling = PAUSE_MIN_LEVEL - 1          # 6 bytes with an 8-deep FIFO
+    chunk = 3
+    assert chunk <= ceiling, "test would exceed the level it means to stay under"
+
+    seq = 0
+    for _ in range(4):
+        payload = [(0xA0 + seq + i) & 0xFF for i in range(chunk)]
+        record = make_record(sm=0, seq=seq, payload=payload)
+        bench.queue_bytes(record)
+
+        span = (len(record) + 1) * bench.byte_cycles
+        clk1_edges, clk2_edges = await bench.count_sclk_rising_edges(span)
+        assert clk1_edges == clk2_edges, (
+            f"CLK1 paused with only {bench.rx_level(0)} bytes in RX FIFO 0: "
+            f"{clk1_edges} CLK1 edges vs {clk2_edges} CLK2 edges. Section 3.4 "
+            f"guarantees a pause requires at least {PAUSE_MIN_LEVEL} bytes")
+
+        assert await bench.drain_miso(), "the record did not clock out"
+        assert bench.rx_level(0) <= ceiling, (
+            f"level {bench.rx_level(0)} exceeded the {ceiling} this test holds "
+            "to; the test, not the DUT, is at fault")
+
+        got = await bench.pop_rx(0, chunk)
+        assert got == payload, f"payload corrupted: got {got}, expected {payload}"
+        seq = (seq + chunk) % SEQ_MODULUS
+
+    assert bench.nack_count(0) == 0, "a NACK appeared with the FIFO never full"
+
+
+# ---------------------------------------------------------------------------
+# Further specification clauses with no previous test
+# ---------------------------------------------------------------------------
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_cfg05_link_en_reasserted_before_the_stop_completes(dut):
+    """CFG-05: re-enabling during a stop finishes the stop, then restarts.
+
+    Section 4.2 step 4: "link_en is level-sensitive: if it is set again before
+    the stop completes, the PEm first finishes the stop and flush, then
+    restarts and latches the configuration at that point."
+
+    Two requirements follow. The flush must still happen, so a FIFO holding
+    data before the toggle must be empty afterwards. And the configuration
+    latched is the one present at the restart, not at the original enable - so
+    a divider written during the toggle must take effect.
+    """
+    bench = LinkBench(dut, sclk_sel=0)
+    await bench.reset()
+    await bench.start_link()
+
+    # Leave data in RX FIFO 0 so the flush is observable.
+    payload = [0xB1, 0xB2, 0xB3]
+    await bench.send(make_record(sm=0, seq=0, payload=payload))
+    assert bench.rx_level(0) == len(payload), (
+        f"level {bench.rx_level(0)}, expected {len(payload)} before the toggle")
+
+    # Drop and immediately re-raise, well inside one byte time, while asking
+    # for a different divider.
+    new_sel = len(SCLK_DIVIDERS) - 1
+    dut.cfg_link_en.value = 0
+    await bench.cycles(2)
+    dut.cfg_sclk_sel.value = new_sel
+    dut.cfg_link_en.value = 1
+
+    # The flush is the observable half of "first finishes the stop and flush".
+    # It cannot be checked against a clock-restart proxy: with link_en low for
+    # only two cycles the clocks never visibly stop, so any "has it restarted?"
+    # predicate is already true and awaits nothing. Wait on the flush itself,
+    # bounded by the stop time section 4.2 step 4 allows.
+    flushed = await bench.wait_until(
+        lambda: bench.all_rx_levels() == [0] * N,
+        bench.byte_cycles * 2 + STOP_MARGIN_CYCLES,
+        "the stop to flush every FIFO before the link restarts")
+    assert flushed, (
+        f"levels {bench.all_rx_levels()} after re-asserting cfg_link_en during "
+        "the stop, expected all zero: section 4.2 step 4 requires the PEm to "
+        "finish the stop and flush before it restarts")
+
+    # The configuration present at the restart is the one that takes effect.
+    bench.sclk_sel = new_sel
+    high, low = await bench.measure_sclk_phases()
+    expected = SCLK_DIVIDERS[new_sel]
+    assert high + low == expected, (
+        f"period {high + low} clk cycles, expected {expected}: the restart did "
+        "not latch the configuration present when it restarted")
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_frm08_header_followed_by_idle_is_a_zero_record(dut):
+    """FRM-08: a header followed by idle bytes parses as SEQ 0 + zero payload.
+
+    Section 8: "The PEm cannot tell idle 0x00 bytes from a real SEQ and
+    payload, so a header followed by idle bytes is read as a record with SEQ 0
+    and an all-zero payload, which is accepted whenever E[s] = 0."
+
+    This is stated as a consequence the firmware must avoid, which makes it a
+    requirement on the parser: with E[0] = 0 the zero payload is accepted, not
+    discarded, and not a format error. Verifying it pins the parser's behaviour
+    on a stream the MCU can legitimately produce mid-write.
+    """
+    bench = await setup(dut)
+
+    code = 0                                    # section 4.4: code 0 -> 1 byte
+    length = PAYLOAD_LEN_BY_CODE[code]
+
+    # Header, then only idle bytes where SEQ and payload would be.
+    bench.queue_bytes([make_header(sm=0, code=code)])
+    bench.queue_idle(1 + length)
+    assert await bench.drain_miso(), "the stream did not clock out"
+
+    assert bench.rx_level(0) == length, (
+        f"level {bench.rx_level(0)}, expected {length}: with E[0] = 0 a header "
+        "followed by idle bytes is an accepted record of zeros (section 8)")
+    assert await bench.pop_rx(0, length) == [IDLE_BYTE] * length, (
+        "the accepted payload was not all zero")
+    assert bench.nack_count(0) == 0, (
+        "a zero record accepted at E[0] = 0 produced a NACK")
+    assert bench.hdr_err() == 0, (
+        f"st_hdr_err = {bench.hdr_err()}: a valid header followed by idle bytes "
+        "is a well-formed record, not a format error")
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_sts03_rx_valid_tracks_the_level(dut):
+    """STS-03: rx_valid[s] is high exactly when st_rx_level[s] is non-zero.
+
+    Section 2.6: st_rx_level is "RX FIFO[s] occupancy, 0-8 bytes. Empty and
+    full are derived from it." Section 2.4 makes rx_valid the head-byte-valid
+    handshake, so the two must agree at every occupancy - otherwise an SM could
+    pull from an empty FIFO, or stall with data waiting.
+
+    Checked at every level from 0 up to DEPTH and back down.
+    """
+    bench = await setup(dut)
+
+    def check(where):
+        for sm in range(N):
+            level = bench.rx_level(sm)
+            valid = bool(bench.rx_valid(sm))
+            assert valid == (level > 0), (
+                f"{where}: SM {sm} has level {level} but rx_valid = "
+                f"{int(valid)}; section 2.6 derives empty from the level")
+
+    check("after reset")
+
+    payload = [(0xC0 + i) & 0xFF for i in range(FIFO_DEPTH)]
+    for i in range(FIFO_DEPTH):
+        await bench.send(make_record(sm=0, seq=i, payload=[payload[i]]))
+        assert bench.rx_level(0) == i + 1, (
+            f"level {bench.rx_level(0)} after {i + 1} bytes")
+        check(f"filling, level {i + 1}")
+
+    for i in range(FIFO_DEPTH):
+        await bench.pop_rx(0, 1)
+        check(f"draining, level {FIFO_DEPTH - i - 1}")
+
+    assert bench.rx_level(0) == 0, "FIFO 0 did not empty"
+    assert not bench.rx_valid(0), "rx_valid still high with an empty FIFO"
