@@ -55,10 +55,12 @@ module pem_link_rx #(
     state_t state_d,state_q;
     logic [7:0] shift_reg, shift_databus;
     logic [8*N-1:0] expected_seq;
-    logic [5:0] payload_len_q [N-1 : 0];
+    logic [5:0] payload_len_q;
     logic [5:0] payload_len;
     logic shift_valid;
-    logic [$clog2(N)-1 : 0] dest_fifo_q;
+    localparam SW = (N > 1) ? $clog2(N) : 1;    // SM index width; at least 1 bit so N = 1 is legal
+    logic [SW-1 : 0] dest_fifo_q;
+    logic bad_ss_q;                 // Record in flight has ss >= N: skipped silently by its length code
     logic [N-1 : 0] fifo_full, fifo_empty, fifo_rden, fifo_wren;
     logic [N-1 : 0] nack_sent;      // One NACK per gap: set with nack_req, cleared when a payload byte is accepted
     logic [7:0]     seq_diff;       // (SEQ - E[s]) mod 256
@@ -76,14 +78,17 @@ module pem_link_rx #(
     logic       hold_live;          // While paused: the waiting byte is a payload byte for a full FIFO
     logic [3:0] lvl_cur;            // RX FIFO level of the current record's SM
 
+    // st_hdr_err
+    logic       err_raise;          // Format error on this byte (WAIT only)
+    logic [7:0] hdr_err_q;          // st_hdr_err register
+
     assign fifo_rden = rx_ready & rx_valid;
     assign rx_valid = ~fifo_empty;
     assign rx_pop = fifo_rden;
     assign exp_pos = expected_seq;
-    assign clr_cur = sm_clr[dest_fifo_q];
-
-    // TODO: placeholder driver, not implemented yet
-    assign st_hdr_err = 8'd0;
+    // dest_fifo_q is meaningless for an ss >= N record, so mask everything indexed by it
+    assign clr_cur = sm_clr[dest_fifo_q] && !bad_ss_q;
+    assign st_hdr_err = hdr_err_q;
 
     // ---------------------------------------------------------------------
     // Mode 1: clk1_hold
@@ -100,10 +105,18 @@ module pem_link_rx #(
     assign bit7_smp  = miso_smp & first_q;
     assign lvl_cur   = st_rx_level[dest_fifo_q*4 +: 4];
     assign hold_pred = !clr_cur &&
-                       ((state_q == PARSE   && !skip_q && lvl_cur >= DEPTH) ||
-                        (state_q == RECEIVE && payload_len_q[dest_fifo_q] != '0 && lvl_cur >= DEPTH - 1));
+                       ((state_q == PARSE   && !skip_q && !bad_ss_q && lvl_cur >= DEPTH) ||
+                        (state_q == RECEIVE && payload_len_q != '0 && lvl_cur >= DEPTH - 1));
     assign hold_live = (state_q == RECEIVE) && fifo_full[dest_fifo_q];
     assign clk1_hold = hold_q;
+
+    // Format-error counter: one count per bad byte, saturates at 255. A clear in the same cycle as a
+    // new error leaves 1, so the error is not lost. Not touched by link_flush (it is CSR status).
+    always_ff @( posedge clk or negedge rst_n ) begin : ERR_HDR
+        if(!rst_n)                                  hdr_err_q <= '0;
+        else if(clr_hdr_err)                        hdr_err_q <= {7'd0, err_raise};
+        else if(err_raise && hdr_err_q != 8'hFF)    hdr_err_q <= hdr_err_q + 8'd1;
+    end
 
     always_ff @(posedge clk or negedge rst_n) begin : CLK1_HOLD
         if(!rst_n) begin
@@ -129,8 +142,9 @@ module pem_link_rx #(
     always_ff @(posedge clk or negedge rst_n) begin : TRANSACTION_SM
         if(!rst_n) begin 
             state_q <= WAIT;
-            for (int j = 0; j < N; j++) payload_len_q[j] <= '0;
+            payload_len_q <= '0;
             dest_fifo_q <= '0;
+            bad_ss_q <= 1'b0;
             expected_seq <= '0;
             nack_sent <= '0;
             skip_q <= 1'b0;
@@ -138,8 +152,9 @@ module pem_link_rx #(
             // Stop flush: drop record-level state so the restarted stream is parsed from a header.
             // E[s] and nack_sent are cleared by sm_clr, which is asserted in the same cycle.
             state_q <= WAIT;
-            for (int j = 0; j < N; j++) payload_len_q[j] <= '0;
+            payload_len_q <= '0;
             dest_fifo_q <= '0;
+            bad_ss_q <= 1'b0;
             expected_seq <= '0;
             nack_sent <= '0;
             skip_q <= 1'b0;
@@ -149,12 +164,13 @@ module pem_link_rx #(
             else if(clr_cur)     skip_q <= 1'b1;
             if(shift_valid) begin
                 if(state_q == WAIT && state_d == PARSE) begin
-                    dest_fifo_q <= shift_databus[5:4];
-                    payload_len_q[shift_databus[5:4]] <= payload_len;
+                    dest_fifo_q <= SW'(shift_databus[5:4]);
+                    payload_len_q <= payload_len;
+                    bad_ss_q <= ({1'b0, shift_databus[5:4]} >= 3'(N));
                 end
                 // Count payload bytes only (not the SEQ byte), accepted or discarded
                 if(state_q == RECEIVE || state_q == DISCARD) begin
-                    payload_len_q[dest_fifo_q] <= payload_len_q[dest_fifo_q] - 1;
+                    payload_len_q <= payload_len_q - 1;
                 end
             end
             // E[s] advances only on a byte actually written into RX FIFO[s]
@@ -179,15 +195,27 @@ module pem_link_rx #(
         fifo_wren = '0;
         nack_req = '0;
         seq_diff = shift_databus - expected_seq[dest_fifo_q*8 +: 8];
+        err_raise = '0;
         case (state_q)
             WAIT: begin
-                // Header 10ss_llll; reserved length codes 12-15 are not a header
-                if(shift_valid && shift_databus[7:6] == 2'b10 && shift_databus[3:0] < 4'd12) state_d = PARSE;
+                // Header 10ss_llll. Format errors (count one each): any non-zero byte that is not a
+                // header, a reserved length code 12-15 (only that byte is discarded), or ss >= N.
+                // Check the length code before ss: a record can only be skipped by a valid length.
+                if(shift_valid) begin
+                    if(shift_databus[7:6] == 2'b10 && shift_databus[3:0] < 4'd12) begin
+                        state_d = PARSE;            // Valid length: go to PARSE even for ss >= N,
+                        if({1'b0, shift_databus[5:4]} >= 3'(N))
+                            err_raise = 1'b1;       // which then skips SEQ + payload (bad_ss_q)
+                    end
+                    else if(shift_databus != 8'h00) err_raise = 1'b1;   // 0x00 is the idle byte
+                end
             end
             PARSE: begin
                 if(shift_valid) begin
-                    if(skip_q || clr_cur) begin
-                        state_d = DISCARD;                  // SM cleared mid-record: skip silently
+                    if(bad_ss_q || skip_q || clr_cur) begin
+                        // ss >= N, or SM cleared mid-record: skip silently (no compare, no NACK).
+                        // bad_ss_q must come first: E[dest_fifo_q] is not this record's SM.
+                        state_d = DISCARD;
                     end else if(seq_diff == 8'd0) begin
                         state_d = RECEIVE;                  // diff = 0: accept
                     end else begin
@@ -201,20 +229,20 @@ module pem_link_rx #(
             RECEIVE: begin
                 if(clr_cur) begin
                     // SM cleared mid-record: write nothing, no NACK, skip the rest by its length
-                    if(shift_valid && payload_len_q[dest_fifo_q] == '0) state_d = WAIT;
-                    else                                                 state_d = DISCARD;
+                    if(shift_valid && payload_len_q == '0) state_d = WAIT;
+                    else                                    state_d = DISCARD;
                 end else if(shift_valid) begin
                     if(!fifo_full[dest_fifo_q]) begin
                         fifo_wren[dest_fifo_q] = 1'b1;     // accept this byte
                     end else if(!nack_sent[dest_fifo_q]) begin
                         nack_req[dest_fifo_q] = 1'b1;      // FIFO full: drop this byte and the rest, NACK
                     end
-                    if(payload_len_q[dest_fifo_q] == '0) state_d = WAIT;           // last payload byte
+                    if(payload_len_q == '0) state_d = WAIT;           // last payload byte
                     else if(fifo_full[dest_fifo_q])     state_d = DISCARD;        // skip the rest
                 end
             end
             DISCARD: begin
-                if(shift_valid && payload_len_q[dest_fifo_q] == '0) state_d = WAIT;
+                if(shift_valid && payload_len_q == '0) state_d = WAIT;
             end
             default: state_d = WAIT;
         endcase
