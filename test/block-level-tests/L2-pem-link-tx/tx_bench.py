@@ -49,9 +49,11 @@ def divider(sclk_sel):
 
 
 def header(sm, length):
-    """TX/RX record header 10ss llll for a payload of 1..8 bytes."""
-    assert 1 <= length <= 8
-    return 0x80 | (sm << 4) | (length - 1)
+    """TX/RX record header 10ss llll for a payload of 1..8, 12, 16, 24 or 32 bytes."""
+    long_codes = {12: 8, 16: 9, 24: 10, 32: 11}
+    assert 1 <= length <= 8 or length in long_codes, f"no length code for {length} bytes"
+    code = length - 1 if length <= 8 else long_codes[length]
+    return 0x80 | (sm << 4) | code
 
 
 class BenchError(AssertionError):
@@ -104,7 +106,7 @@ class Item:
 
 
 class TxBench:
-    def __init__(self, dut, mode=MODE, sclk_sel=SCLK_SEL, miso_dly=MISO_DLY):
+    def __init__(self, dut, mode=MODE, sclk_sel=SCLK_SEL, miso_dly=MISO_DLY, start_clock=True):
         self.dut = dut
         self.mode = mode
         self.sclk_sel = sclk_sel
@@ -179,8 +181,15 @@ class TxBench:
 
         self.half = divider(sclk_sel) // 2
         self.bc = 8 * divider(sclk_sel)
-        Clock(dut.clk, CLK_PERIOD_PS, unit="ps").start(start_high=False)
-        cocotb.start_soon(self._loop())
+        if start_clock:
+            Clock(dut.clk, CLK_PERIOD_PS, unit="ps").start(start_high=False)
+        self._loop_task = cocotb.start_soon(self._loop())
+
+    def retire(self):
+        """Stop this bench's per-clk loop and checkers (a new bench takes over)."""
+        self.assert_ok()
+        self.armed = False
+        self._loop_task.cancel()
 
     # ------------------------------------------------------------------ util
 

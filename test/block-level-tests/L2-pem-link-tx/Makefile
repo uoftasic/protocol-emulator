@@ -5,7 +5,9 @@
 #   make N=2 MODE=1               one sweep point
 #   make sweep                    every configuration the plan sweeps
 #   make TESTCASE=test_sa_5_timeout_exact
-#   make WAVES=1                  write pem_link.fst
+#   make WAVES=1                  write pem_link.fst (Icarus)
+#   make SIM=questa CODE_COV=1    code coverage, UCDB in cov/ (needs vsim on PATH)
+#   make cov-sweep cov-report     every sweep point under Questa, merged report
 
 SIM ?= icarus
 TOPLEVEL_LANG ?= verilog
@@ -23,10 +25,23 @@ export N CLK_HZ SCLK_SEL MISO_DLY MODE
 
 COCOTB_TOPLEVEL = pem_link
 COCOTB_TEST_MODULES = test_pem_link_tx
+VERILOG_SOURCES += $(addprefix $(SRC_DIR)/,$(PROJECT_SOURCES))
+CFG_TAG = N$(N)_M$(MODE)_S$(SCLK_SEL)_D$(MISO_DLY)
+COCOTB_RESULTS_FILE = results_$(CFG_TAG).xml
+
+ifeq ($(SIM),icarus)
 COMPILE_ARGS += -g2012 -P$(COCOTB_TOPLEVEL).N=$(N)
 SIM_BUILD = sim_build/rtl_$(N)
-VERILOG_SOURCES += $(addprefix $(SRC_DIR)/,$(PROJECT_SOURCES))
-COCOTB_RESULTS_FILE = results_N$(N)_M$(MODE)_S$(SCLK_SEL)_D$(MISO_DLY).xml
+else
+# Questa: N is set at elaboration
+SIM_ARGS += -gN=$(N)
+SIM_BUILD = sim_build/questa_$(CFG_TAG)
+ifeq ($(CODE_COV),1)
+COMPILE_ARGS += +cover=bcesf
+SIM_ARGS += -coverage -do {coverage save -onexit $(CURDIR)/cov/$(CFG_TAG).ucdb}
+$(shell mkdir -p $(CURDIR)/cov)
+endif
+endif
 
 ifeq ($(WAVES),1)
 VERILOG_SOURCES += $(CURDIR)/wave_probe.sv
@@ -57,5 +72,29 @@ sweep:
 	-$(MAKE) N=3 MODE=0 MISO_DLY=2 sim
 	-$(MAKE) N=3 MODE=1 MISO_DLY=2 sim
 	-$(MAKE) N=4 MODE=0 MISO_DLY=2 SCLK_SEL=3 sim
+
+# Code coverage over the sweep points (Questa). About 25 min per point with
+# coverage on, so the /32 point runs one E2E test only (it adds the divider branches).
+.PHONY: cov-sweep cov-report
+cov-sweep:
+	-$(MAKE) SIM=questa CODE_COV=1 N=4 MODE=0 MISO_DLY=2 sim
+	-$(MAKE) SIM=questa CODE_COV=1 N=4 MODE=1 MISO_DLY=2 sim
+	-$(MAKE) SIM=questa CODE_COV=1 N=2 MODE=0 MISO_DLY=2 sim
+	-$(MAKE) SIM=questa CODE_COV=1 N=2 MODE=1 MISO_DLY=2 sim
+	-$(MAKE) SIM=questa CODE_COV=1 N=1 MODE=0 MISO_DLY=2 sim
+	-$(MAKE) SIM=questa CODE_COV=1 N=1 MODE=1 MISO_DLY=2 sim
+	-$(MAKE) SIM=questa CODE_COV=1 N=4 MODE=0 MISO_DLY=1 sim
+	-$(MAKE) SIM=questa CODE_COV=1 N=4 MODE=0 MISO_DLY=3 sim
+	-$(MAKE) SIM=questa CODE_COV=1 N=3 MODE=0 MISO_DLY=2 sim
+	-$(MAKE) SIM=questa CODE_COV=1 N=3 MODE=1 MISO_DLY=2 sim
+	-$(MAKE) SIM=questa CODE_COV=1 N=4 MODE=0 MISO_DLY=2 SCLK_SEL=3 TESTCASE=test_e2e_1_mode0_random sim
+
+# Designs built with different N do not merge line by line, so merge per N.
+cov-report:
+	for n in 1 2 3 4; do \
+	  vcover merge -out cov/merged_N$$n.ucdb cov/N$${n}_*.ucdb && \
+	  vcover report -summary -output cov/summary_N$$n.txt cov/merged_N$$n.ucdb && \
+	  vcover report -details -zeros -output cov/misses_N$$n.txt cov/merged_N$$n.ucdb; \
+	done
 
 include $(shell PATH="$(PATH)" cocotb-config --makefiles)/Makefile.sim

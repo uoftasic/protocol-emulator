@@ -9,6 +9,7 @@ drain and fails on any checker error.
 import random
 
 import cocotb
+from cocotb.triggers import FallingEdge, Timer
 
 from tx_bench import (ACK_BASE, COV, MISO_DLY, MODE, N, NACK_BASE, BenchError, rd,
                       TxBench, setup)
@@ -723,14 +724,17 @@ async def test_sb_5_nack_count_saturates(dut):
 
 @tst(skip=N < 2)
 async def test_sb_6_clr_nack_one_sm(dut):
+    """clr_nack[s] clears only SM s; done for every SM in turn."""
     b = await setup(dut)
-    b.queue(b.gap_rec(0) + b.gap_rec(1))
-    await b.wait_item(lambda i: i.kind == "nack" and i.sm == 1, 40)
+    b.queue([x for s in range(N) for x in b.gap_rec(s)])
+    await b.wait_item(lambda i: i.kind == "nack" and i.sm == N - 1, 20 * N)
     await b.wait_bytes(2)
-    await b.pulse_clr_nack(0)
-    await b.wait_bytes(1)
-    nc = rd(dut.st_nack_cnt)
-    assert (b._slice(nc, 0, 8), b._slice(nc, 1, 8)) == (0, 1)
+    for s in range(N):
+        await b.pulse_clr_nack(s)
+        await b.wait_bytes(1)
+        nc = rd(dut.st_nack_cnt)
+        got = [b._slice(nc, i, 8) for i in range(N)]
+        assert got == [0] * (s + 1) + [1] * (N - s - 1), f"after clr_nack[{s}]: {got}"
     await b.finish()
 
 
@@ -860,6 +864,24 @@ async def test_sc_5_age_from_oldest_byte(dut):
     b.push(0, [0x63])
     r = await next_rec(b, 0, start)
     assert (r.idx, r.code + 1) == (k + 17, 3), f"{r}, k={k}"
+    await b.finish()
+
+
+@tst(timeout_ms=40, skip=N < 2)
+async def test_sc_8_age_expired_while_blocked(dut):
+    """A byte whose tx_age (255) expires while another SM's record holds MOSI is
+    sent as soon as that record ends, not 256 byte times later. Every SM in turn."""
+    b = await setup(dut)
+    for s in range(N):
+        t = (s + 1) % N
+        b.set_tx(batch=8, age=255)
+        start = b.byte_idx
+        k = await push_mid(b, s, [0x40 + s])     # eligible from byte k + 256 on
+        await b.wait_mid(k + 250)
+        h = await blocker(b, t)                  # holds MOSI over bytes h .. h + 8
+        assert h + 8 > k + 256, f"blocker {h} ends before the age expires"
+        r = await next_rec(b, s, start)
+        assert (r.idx, r.code + 1) == (h + 9, 1), f"SM {s}: {r}, k={k}, h={h}"
     await b.finish()
 
 
@@ -1197,6 +1219,71 @@ async def test_sh_2_stop_mid_record(dut):
 @tst()
 async def test_sh_3_link_en_back_before_stop_completes(dut):
     await stop_case(await setup(dut), quick_restart=True)
+
+
+async def global_reset(b):
+    """Pull rst_n low mid-traffic (the CSR block resets link_en with it), check the
+    reset values on every output, release, and return a fresh bench on a new link."""
+    dut = b.dut
+    b.retire()
+    dut.rst_n.value = 0
+    dut.cfg_link_en.value = 0
+    dut.tx_valid.value = 0
+    dut.rx_ready.value = 0
+    dut.miso.value = 0
+    await Timer(1, "ns")                           # asynchronous: no clock edge needed
+    for cyc in range(4):
+        got = {k: rd(getattr(dut, k)) for k in
+               ("sclk_tx", "sclk_rx", "mosi", "tx_ready", "rx_valid",
+                "st_tx_level", "st_rx_level", "st_nack_cnt", "st_hdr_err")}
+        want = dict.fromkeys(got, 0)
+        want["tx_ready"] = (1 << N) - 1
+        assert got == want, f"cycle {cyc} of reset: {got}"
+        await FallingEdge(dut.clk)
+    nb = TxBench(dut, start_clock=False)
+    await nb.reset()
+    await nb.start_link()
+    return nb
+
+
+async def traffic_after_reset(b):
+    """Records, ACK values, NACK values and counts all start again from 0."""
+    for s in range(N):
+        b.set_ack(s, every=1, timeout=0)
+        b.push(s, nz(0x20 + 8 * s, 3))
+    for s in range(N):
+        await b.feed_and_pop(s, 2)
+    b.queue(b.gap_rec(0))
+    await b.wait_item(lambda i: i.kind == "nack" and i.sm == 0, 40)
+    for s in range(N):
+        assert [a.value for a in b.of("ack", s)][-1:] == [2], f"SM {s}: {b.of('ack', s)}"
+    assert b.of("nack", 0)[-1].value == 2
+
+
+@tst(timeout_ms=40)
+async def test_sh_4_global_reset_mid_traffic(dut):
+    """rst_n mid-record, then rst_n while the link is stopping (ctrl in STOP)."""
+    b = await setup(dut)
+    b.set_ack(0, every=1, timeout=0)
+    await b.feed_and_pop(0, 3)
+    b.queue(b.gap_rec(0))
+    await b.wait_item(lambda i: i.kind == "nack" and i.sm == 0, 40)
+    h = await blocker(b, N - 1)
+    b.push(0, nz(0x90, 4))
+    await b.wait_mid(h + 3)                        # record payload on MOSI
+    b.expect_rec.clear()
+    b = await global_reset(b)
+    await traffic_after_reset(b)
+
+    h = await blocker(b, N - 1)
+    await b.wait_mid(h + 3)
+    b.dut.cfg_link_en.value = 0                    # stop requested, waits for the byte end
+    await b.tick(3)
+    assert not b.stopped, "link already stopped: reset would not hit the STOP state"
+    b.expect_rec.clear()
+    b = await global_reset(b)
+    await traffic_after_reset(b)
+    await b.finish()
 
 
 # ===================================================================== E2E
