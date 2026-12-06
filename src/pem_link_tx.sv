@@ -35,6 +35,7 @@ module pem_link_tx #(
     logic [7:0]   c_arr  [N];
     logic [N-1:0] nack_pend_v, ack_pend_v, tx_elig_v;
     logic [N-1:0] nack_start, ack_start, rec_start;
+    logic [N-1:0] nack_load;    // NACK second byte (E[s]) loaded this cycle
     logic [7:0]   f_rd_data [N];
     logic [3:0]   f_level   [N];
     logic [N-1:0] f_full, f_empty, f_rd_en;
@@ -90,8 +91,10 @@ module pem_link_tx #(
                     if (ack_start[s])   last_rep <= c_cnt;
                     if (ack_start[s])                         ack_timer <= 9'd0;
                     else if (mosi_load && !ack_timer[8])      ack_timer <= ack_timer + 9'd1;
+                    // Clear on the second-byte load, not on selection: a request before the
+                    // load is absorbed, since that byte samples the latest E[s]. Set beats clear.
                     if (nack_req[s])          nack_pend <= 1'b1;
-                    else if (nack_start[s])   nack_pend <= 1'b0;
+                    else if (nack_load[s])    nack_pend <= 1'b0;
                     if (f_empty[s] || rec_start[s])           age <= 8'd0;
                     else if (mosi_load && age != 8'hFF)       age <= age + 8'd1;
                 end
@@ -139,6 +142,10 @@ module pem_link_tx #(
             else if (ack_found)  ack_start[ack_sm]   = 1'b1;
             else if (tx_found)   rec_start[tx_sm]    = 1'b1;
         end
+    end
+    always_comb begin
+        nack_load = '0;
+        if (mosi_load && state == S_NACK2) nack_load[cur_sm] = 1'b1;
     end
     logic [7:0]   nxt_byte;
     logic [N-1:0] pop_en;

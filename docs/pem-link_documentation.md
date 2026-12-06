@@ -125,7 +125,7 @@ CSR addresses and register packing are not defined yet; only signal semantics ar
 
 ### 3.4 Interface rules
 
-- **NACK set beats clear.** If `nack_req[s]` arrives in the same cycle TX starts sending a NACK for SM *s*, pending stays set. `nack_sent` in RX prevents duplicate requests for one gap.
+- **NACK pending clears on the second byte.** NACK pending for SM *s* clears when TX loads the NACK's second byte (E[s]), not when it selects the NACK. A `nack_req[s]` that arrives before that load is absorbed: the NACK carries E[s] as sampled at the load, so it already reports the latest position. A `nack_req[s]` in the same cycle as the load, or later, keeps pending set (set beats clear) and causes another NACK. `nack_sent` in RX prevents duplicate requests for one gap.
 - **`exp_pos` is sampled late.** TX reads E[s] when it loads the NACK's second byte. E[s] is stable then, because RX drops every record with SEQ ≠ E[s] until the MCU resends.
 - **`sm_clr` hits both sides in one cycle.** Otherwise RX could restart at position 0 while TX still reports an old C[s].
 - **`clk1_hold` prediction (mode 1).** RX decides one byte ahead. When it samples bit 7 of byte *n*, it sets `clk1_hold` for byte *n*+1 from registered state only (parser state and RX FIFO level), without waiting for the rest of byte *n*:
@@ -220,6 +220,7 @@ MOSI carries three item types plus the idle byte `0x00`:
 **NACK (loss recovery).** NACK is kept in both modes.
 
 - NACK pending is set when a record arrives ahead of E[s] (`diff = 1–127`), or when bytes of an accepted record are dropped because the RX FIFO is full (mode 0 only).
+- NACK pending is one bit per SM. A request that arrives before the pending NACK's second byte is loaded is merged into that NACK; a request from that load on causes another NACK (see Interface rules).
 - A per-SM bit `nack_sent` limits this to one NACK per gap: it is set together with NACK pending and cleared each time a payload byte is accepted for that SM. While `nack_sent` = 1, further out-of-order records are dropped without raising a new NACK.
 - The NACK carries the current E[s]; the MCU resends starting at that position. Records that overlap already accepted bytes are dropped silently, so the stream resynchronizes on the first record whose SEQ equals E[s].
 - Each NACK sent increments `st_nack_cnt[s]` (saturating).
