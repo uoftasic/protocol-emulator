@@ -67,8 +67,8 @@ CSR addresses and register packing are not defined yet; only signal semantics ar
 | `cfg_miso_dly` | in | 2 | 2 | MISO sample delay *k*: MISO is sampled *k* `clk` cycles after each CLK1 falling edge. Value = *k* (1–3); 0 is treated as 1. Latched when `link_en` rises. See SPI framing and clocking. |
 | `cfg_tx_batch` | in | 4 | 4 | TX batch threshold, 1–8 bytes. 0 is treated as 1; values above 8 as 8. |
 | `cfg_tx_age` | in | 8 | 16 | Latency bound for TX FIFO[s], in MOSI byte times: no byte waits longer than this before its FIFO becomes eligible, even if the FIFO holds fewer than `tx_batch` bytes. 0 = eligible as soon as the FIFO is non-empty. Exact timing: see `tx_age` timing in PEm → MCU packets. |
-| `cfg_ack_every` | in | 8N | 4 per SM | ACK byte-count threshold per SM. 0 = this SM sends no ACK at all (neither count- nor timeout-triggered). 32 is recommended for fixed-rate protocols. |
-| `cfg_ack_timeout` | in | 8N | 32 per SM | ACK timeout per SM, in MOSI byte times, counted from the last ACK sent for this SM; 0 means 256. 256 is recommended for fixed-rate protocols. |
+| `cfg_ack_every` | in | 8N | 4 per SM | ACK byte-count threshold per SM. 0 = this SM sends no ACK at all (neither count- nor timeout-triggered). Recommended: 4 in mode 0 (§5), 0 in mode 1 (§6). |
+| `cfg_ack_timeout` | in | 8N | 32 per SM | ACK timeout per SM, in MOSI byte times, counted from the last ACK sent for this SM; 0 means 256. Recommended: 32 in mode 0 (§5). |
 | `sm_rst` | in | N | — | Per-SM link reset, level-sensitive: SM *s* is held in reset for as long as `sm_rst[s]` = 1, which may be any number of cycles (e.g. a CSR bit written 1, then 0). Driven by both the CSR per-SM reset and the global soft reset. See Per-SM reset. |
 | `clr_hdr_err` | in | 1 | — | Single-cycle pulse; clears `st_hdr_err`. |
 | `clr_nack` | in | N | — | Single-cycle pulse per SM; clears `st_nack_cnt[s]`. |
@@ -219,7 +219,7 @@ MOSI carries three item types plus the idle byte `0x00`:
 
 **ACK timer.** The timer counts MOSI byte boundaries and saturates at 256. It restarts at 0 at the boundary where an ACK for SM *s* is selected (that boundary is not counted), is held at 0 while `sm_clr[s]` is high, and is 0 at link start. The timeout is reached at a boundary if the count before that boundary is ≥ T, where T is `ack_timeout[s]` (0 = 256). So, numbering MOSI bytes from 0 at link start, the next timeout-triggered ACK can start at the earliest on byte *k* + T + 1 if the last ACK for SM *s* started on byte *k*; on byte T if there has been no ACK since link start; and on byte *m* + 1 + T if `sm_clr[s]` last fell during byte *m*.
 
-`ack_every[s]` = 0 disables both ACK triggers for that SM. From C[s] the MCU knows how many bytes have left the RX FIFO and therefore how much FIFO space remains.
+`ack_every[s]` = 0 disables both ACK triggers for that SM. The timeout bounds how many bytes can be counted between ACKs: within T + 1 ≤ 257 byte times MISO delivers at most about 241 payload bytes (all records 32 bytes long), so `ack_every` above about 242 never triggers by count in either mode. From C[s] the MCU knows how many bytes have left the RX FIFO and therefore how much FIFO space remains.
 
 **NACK (loss recovery).** NACK is kept in both modes.
 
@@ -238,6 +238,7 @@ Mode 0 runs several SMs at once and relies on the MCU to avoid RX overflow by pr
 - **RX FIFO full:** if RX FIFO[s] is full when a payload byte of an accepted record arrives, that byte and the rest of the record are dropped. NACK pending and `nack_sent` are set for SM *s*. E[s] stays at the first dropped byte, so the NACK tells the MCU exactly where to resume.
 - **Edge case:** a record that exactly fills the FIFO to 8 bytes is accepted completely; the next payload byte that finds the FIFO full triggers the drop and the NACK.
 - **ACK usage:** the MCU should keep each SM's in-flight bytes (sent minus last ACKed C[s]) at or below 8. `ack_every` / `ack_timeout` set how fresh that credit information is.
+- **Recommended ACK settings:** `ack_every` = 4 and `ack_timeout` = 32. With at most 8 bytes in flight, C[s] − last_reported[s] never exceeds 8, so `ack_every` > 8 never triggers by count and only the timeout sends ACKs. An ACK after half the FIFO returns credit before the MCU runs out; the timeout reports the last few bytes of a burst. Each ACK takes 2 MOSI bytes, so at full RX rate `ack_every` = 4 uses about 40% of MOSI; if TX traffic needs more, 6–8 halves that at the cost of the MCU sometimes waiting for credit (no data is lost).
 
 ## 6. Mode 1 — Pull
 
@@ -247,7 +248,7 @@ Mode 1 runs a single protocol (including Ethernet and high-speed SPI slave) and 
 - **Pause rule:** CLK1 is held low for a byte time when that byte would be written to a full RX FIFO[s], and stays low until the FIFO has space. RX predicts this one byte ahead (see `clk1_hold` prediction in Interface rules). Headers, SEQ bytes and idle bytes never cause a pause; a record that is dropped can cause at most one pause, before its first payload byte.
 - **RX FIFO full:** no data is dropped for FIFO-full reasons. A record that exactly fills the FIFO to 8 bytes pauses CLK1 before the next payload byte.
 - **NACK still active:** NACK on sequence gaps (`diff = 1–127`) remains, e.g. after a reset of one side.
-- **ACK optional:** the MCU may set `ack_every[s]` = 0 to disable ACKs, since back-pressure is provided by CLK1.
+- **ACK optional:** the MCU may set `ack_every[s]` = 0 to disable ACKs, since back-pressure is provided by CLK1. This is the recommended setting: it leaves MOSI to TX data. If the MCU wants coarse progress reports, use `ack_every` = 32 with `ack_timeout` = 0 (256).
 - **Requires two MCU SPI slaves:** one on CLK1/MISO and one on CLK2/MOSI.
 - **Halted SM:** SM halt is not an input to this module. A halted SM stops pulling, its FIFO and link state are preserved, and if its RX FIFO fills, CLK1 stays paused indefinitely. To recover, either the SM resumes pulling (CLK1 restarts at the next byte boundary once the FIFO has space), or the MCU writes `sm_rst[s]` over UART, which empties the FIFO and releases the pause (a half-received record is skipped, see Per-SM reset). UART configuration, CLK2 and MOSI are not affected by the pause.
 - **Throughput target:** with an SM pulling continuously at 10 Mbit/s and the MCU writing whole frames in advance, RX must not under-run, no NACK must occur, and CLK1 may pause only on byte boundaries.
