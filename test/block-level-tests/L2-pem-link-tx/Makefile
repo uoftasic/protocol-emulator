@@ -41,8 +41,9 @@ ifneq ($(wildcard $(VENV)/bin/cocotb-config),)
 export PATH := $(VENV)/bin:$(PATH)
 endif
 
-# Sweep points: N MODE MISO_DLY (plan: N = 1, 2, 4 x mode 0, 1; MISO_DLY 1 and 3
-# for the NACK-merge boundary cases SB-2/3)
+# Sweep points: N MODE MISO_DLY SCLK_SEL (plan: N = 1, 2, 4 x mode 0, 1; N = 3 for
+# a round-robin wrap that is not a power of two; MISO_DLY 1 and 3 for the
+# NACK-merge boundary cases SB-2/3; SCLK_SEL 3 for the slowest divider)
 .PHONY: sweep
 sweep:
 	-$(MAKE) N=4 MODE=0 MISO_DLY=2 sim
@@ -53,5 +54,8 @@ sweep:
 	-$(MAKE) N=1 MODE=1 MISO_DLY=2 sim
 	-$(MAKE) N=4 MODE=0 MISO_DLY=1 sim
 	-$(MAKE) N=4 MODE=0 MISO_DLY=3 sim
+	-$(MAKE) N=3 MODE=0 MISO_DLY=2 sim
+	-$(MAKE) N=3 MODE=1 MISO_DLY=2 sim
+	-$(MAKE) N=4 MODE=0 MISO_DLY=2 SCLK_SEL=3 sim
 
 include $(shell PATH="$(PATH)" cocotb-config --makefiles)/Makefile.sim

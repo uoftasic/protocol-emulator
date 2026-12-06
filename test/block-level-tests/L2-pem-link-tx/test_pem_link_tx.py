@@ -1264,12 +1264,16 @@ async def e2e(dut, seed, credit, cheat=0.0, n=48, pop_rate=(0.02, 0.3)):
     for s in range(N):
         b.set_ack(s, every=rng.randint(1, 6), timeout=rng.randint(1, 40))
     tx_left = [n] * N
-    p_pop = [rng.uniform(*pop_rate) for _ in range(N)]
+    # Rates are per clk, tuned for /4 (32 clk per byte); scale them so the
+    # traffic per byte time stays the same at slower dividers.
+    k = 32 / b.bc
+    p_pop = [rng.uniform(*pop_rate) * k for _ in range(N)]
+    p_push = 0.05 * k
 
     def hook(bench):
         for s in range(N):
             bench.rx_always[s] = rng.random() < p_pop[s]
-            if tx_left[s] and not bench.tx_src[s] and rng.random() < 0.05:
+            if tx_left[s] and not bench.tx_src[s] and rng.random() < p_push:
                 bench.tx_src[s].append(rng.randrange(256))
                 tx_left[s] -= 1
     b.per_cycle_hook = hook
