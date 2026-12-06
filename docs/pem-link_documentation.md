@@ -215,6 +215,8 @@ MOSI carries three item types plus the idle byte `0x00`:
 - `C[s] − last_reported[s] >= ack_every[s]`, or
 - `C[s] − last_reported[s] > 0` and `ack_timeout[s]` MOSI byte times have passed since the last ACK sent for this SM (0 = 256). Before the first ACK, the timer counts from link start or from the last `sm_clr[s]`.
 
+**ACK timer.** The timer counts MOSI byte boundaries and saturates at 256. It restarts at 0 at the boundary where an ACK for SM *s* is selected (that boundary is not counted), is held at 0 while `sm_clr[s]` is high, and is 0 at link start. The timeout is reached at a boundary if the count before that boundary is ≥ T, where T is `ack_timeout[s]` (0 = 256). So, numbering MOSI bytes from 0 at link start, the next timeout-triggered ACK can start at the earliest on byte *k* + T + 1 if the last ACK for SM *s* started on byte *k*; on byte T if there has been no ACK since link start; and on byte *m* + 1 + T if `sm_clr[s]` last fell during byte *m*.
+
 `ack_every[s]` = 0 disables both ACK triggers for that SM. From C[s] the MCU knows how many bytes have left the RX FIFO and therefore how much FIFO space remains.
 
 **NACK (loss recovery).** NACK is kept in both modes.
