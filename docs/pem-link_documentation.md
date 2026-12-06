@@ -78,7 +78,7 @@ CSR addresses and register packing are not defined yet; only signal semantics ar
 | Port | Dir | Width | Reset | Description |
 | --- | --- | --- | --- | --- |
 | `st_hdr_err` | out | 8 | 0 | MISO format-error count. Saturates at 255; does not wrap. |
-| `st_nack_cnt` | out | 8N | 0 | NACKs sent per SM. Saturating. |
+| `st_nack_cnt` | out | 8N | 0 | NACKs sent per SM, counted when the NACK's first byte is loaded. Saturates at 255. Cleared only by `clr_nack[s]`, not by `sm_rst`. If `clr_nack[s]` and a NACK start for SM *s* fall in the same cycle, the result is 1. |
 | `st_rx_level` | out | 4N | 0 | RX FIFO[s] occupancy, 0–8 bytes. Empty and full are derived from it. |
 | `st_tx_level` | out | 4N | 0 | TX FIFO[s] occupancy, 0–8 bytes. |
 
@@ -255,7 +255,7 @@ Mode 1 runs a single protocol (including Ethernet and high-speed SPI slave) and 
 `sm_rst[s]` resets one SM's link without touching the others or any configuration. It is a level: the effects below apply on every cycle it is high, and the SM restarts when it falls.
 
 - Flushes RX FIFO[s] and TX FIFO[s].
-- Clears E[s], C[s], the last-reported value, and the NACK/ACK pending flags (including `nack_sent`).
+- Clears E[s], C[s], the last-reported value, and the NACK/ACK pending flags (including `nack_sent`). `st_nack_cnt[s]` is not affected; only `clr_nack[s]` clears it.
 - If the MISO parser is in the middle of a record for SM *s* (its SEQ or payload), the rest of that record is still counted by its length code but discarded: nothing is written to RX FIFO[s], no NACK is raised, and `st_hdr_err` does not count. The parser then waits for the next header. In mode 1, a CLK1 pause for that record is released, since RX FIFO[s] is now empty.
 - If the reset arrives while the header of an SM *s* record is still being received, or in the cycle it completes, and `sm_rst[s]` has fallen again before the SEQ byte, that record is not guaranteed to be skipped: it is checked against the cleared E[s] = 0 like any other record. Correct behaviour relies on the reset sequence in section 8, which ensures no SM *s* record is in flight when the reset is written.
 - `sm_rst[s]` must stay high for at least one full MISO byte time. A CSR bit written 1 then 0 over UART meets this easily; a global soft reset implemented as a single-cycle pulse does not, and must be stretched or registered before it drives `sm_rst`.
