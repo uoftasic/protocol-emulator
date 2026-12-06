@@ -66,7 +66,7 @@ CSR addresses and register packing are not defined yet; only signal semantics ar
 | `cfg_sclk_sel` | in | 2 | 0 | SCLK divider: 0 = ÷4, 1 = ÷8, 2 = ÷16, 3 = ÷32. Latched when `link_en` rises. |
 | `cfg_miso_dly` | in | 2 | 2 | MISO sample delay *k*: MISO is sampled *k* `clk` cycles after each CLK1 falling edge. Value = *k* (1–3); 0 is treated as 1. Latched when `link_en` rises. See SPI framing and clocking. |
 | `cfg_tx_batch` | in | 4 | 4 | TX batch threshold, 1–8 bytes. 0 is treated as 1; values above 8 as 8. |
-| `cfg_tx_age` | in | 8 | 16 | Maximum time data may wait in TX FIFO[s], in MOSI byte times: once the oldest byte has waited this long, a record is sent even if the FIFO holds fewer than `tx_batch` bytes. 0 = send as soon as the FIFO is non-empty. |
+| `cfg_tx_age` | in | 8 | 16 | Latency bound for TX FIFO[s], in MOSI byte times: no byte waits longer than this before its FIFO becomes eligible, even if the FIFO holds fewer than `tx_batch` bytes. 0 = eligible as soon as the FIFO is non-empty. Exact timing: see `tx_age` timing in PEm → MCU packets. |
 | `cfg_ack_every` | in | 8N | 4 per SM | ACK byte-count threshold per SM. 0 = this SM sends no ACK at all (neither count- nor timeout-triggered). 32 is recommended for fixed-rate protocols. |
 | `cfg_ack_timeout` | in | 8N | 32 per SM | ACK timeout per SM, in MOSI byte times, counted from the last ACK sent for this SM; 0 means 256. 256 is recommended for fixed-rate protocols. |
 | `sm_rst` | in | N | — | Per-SM link reset, level-sensitive: SM *s* is held in reset for as long as `sm_rst[s]` = 1, which may be any number of cycles (e.g. a CSR bit written 1, then 0). Driven by both the CSR per-SM reset and the global soft reset. See Per-SM reset. |
@@ -207,6 +207,8 @@ MOSI carries three item types plus the idle byte `0x00`:
 2. **ACK** — among SMs with ACK pending, lowest index first. The second byte is C[s] at the moment of selection; that value is stored as the SM's *last-reported* value.
 3. **TX record** — round-robin among SMs whose TX FIFO is non-empty and *eligible*: the FIFO holds at least `tx_batch` bytes, or its oldest byte has waited `tx_age` MOSI byte times. The record length is the largest encodable length not exceeding the current FIFO occupancy (with an 8-byte FIFO, codes 0–7 only).
 4. **Idle** — send `0x00`.
+
+**`tx_age` timing.** The age of TX FIFO[s] counts MOSI byte boundaries. It is 0 while the FIFO is empty and restarts at 0 when a record for SM *s* is selected; otherwise it increments at each MOSI byte boundary, saturating at 255. At a boundary, the FIFO is age-eligible if its age before that boundary's increment is ≥ `tx_age`. So a byte pushed during MOSI byte *k* into an empty FIFO, with no record of SM *s* in flight, makes the FIFO eligible from the start of byte *k* + 1 + `tx_age`. A byte pushed while a record of SM *s* is on MOSI is timed from that record's start, so its FIFO may become eligible earlier than `tx_age` after the push, never later. Eligible is not sent: the record still waits for the scheduler.
 
 ### 4.7 ACK / NACK mechanism
 
