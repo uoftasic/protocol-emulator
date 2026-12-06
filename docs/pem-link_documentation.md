@@ -80,7 +80,7 @@ CSR addresses and register packing are not defined yet; only signal semantics ar
 | `st_hdr_err` | out | 8 | 0 | MISO format-error count. Saturates at 255; does not wrap. |
 | `st_nack_cnt` | out | 8N | 0 | NACKs sent per SM, counted when the NACK's first byte is loaded. Saturates at 255. Cleared only by `clr_nack[s]`, not by `sm_rst`. If `clr_nack[s]` and a NACK start for SM *s* fall in the same cycle, the result is 1. |
 | `st_rx_level` | out | 4N | 0 | RX FIFO[s] occupancy, 0–8 bytes. Empty and full are derived from it. |
-| `st_tx_level` | out | 4N | 0 | TX FIFO[s] occupancy, 0–8 bytes. |
+| `st_tx_level` | out | 4N | 0 | TX FIFO[s] occupancy, 0–8 bytes. A record's payload bytes leave the FIFO one at a time, each when it is loaded for transmission on MOSI; selecting the record does not remove them. |
 
 ## **3. Internal blocks**
 
