@@ -134,6 +134,9 @@ module pem_core #(
     logic        start_allowed;
     logic        retained_instruction;
     logic        running;
+    logic        safe_idle;
+    logic        frozen_idle;
+    logic        frozen_retained;
     logic        halted;
     logic        stalled;
     logic        waiting_sync;
@@ -265,7 +268,7 @@ module pem_core #(
                 o_csr_dout = {14'd0, cont_run, step_pending};
             end
             CSR_SM_STATUS: begin
-                o_csr_dout = {8'd0, stall_cause, 1'b0, invalid_instruction,
+                o_csr_dout = {6'd0, frozen_retained, frozen_idle, stall_cause, safe_idle, invalid_instruction,
                               waiting_sync, stalled, running};
             end
             CSR_PC: begin
@@ -390,6 +393,14 @@ module pem_core #(
     assign running = (state_q != STATE_FETCH && state_q != STATE_FROZEN) ||
                      step_pending || (cont_run && !i_halt_req && !halt_pending);
     assign halted = !running;
+    // SM_STATUS bit 4: no instruction in flight, no STEP, and no effective CONT_RUN; ignores i_halt_req.
+    // Ignoring i_halt_req keeps the engine's GMT hold from satisfying its own write gate.
+    assign safe_idle = !((state_q != STATE_FETCH && state_q != STATE_FROZEN) ||
+                         step_pending || (cont_run && !halt_pending));
+    // SM_STATUS bit 8: no instruction in flight and no STEP pending; ignores CONT_RUN and i_halt_req.
+    assign frozen_idle = !((state_q != STATE_FETCH && state_q != STATE_FROZEN) || step_pending);
+    // SM_STATUS bit 9: core is frozen with a blocked instruction retained for resume.
+    assign frozen_retained = state_q == STATE_FROZEN;
     assign stall_cause = (state_q == STATE_EXECUTE || state_q == STATE_FROZEN) ?
                          blocked_cause : 3'd0;
     assign stalled = (state_q == STATE_EXECUTE || state_q == STATE_FROZEN) &&

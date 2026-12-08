@@ -19,6 +19,8 @@ X, Y, ISR, OSR, SHIFT_COUNT, INIT_PC, PIN_CTRL, PIN_OUT, PIN_DIR = range(7, 16)
 SYNC_STATE, SYNC_SET, SYNC_CLEAR, SYNC_STATUS = range(4)
 STEP, CONT_RUN, RESET = 1, 2, 4
 RUNNING, STALLED, WAITING_SYNC, INVALID = 1, 2, 4, 8
+SAFE_IDLE, FROZEN_IDLE = 0x10, 0x100
+FROZEN_RETAINED = 0x200
 NOP = 0xA042
 NUM_CORES = int(os.environ.get("PEM_ARRAY_NUM_CORES", "4"))
 NUM_SYNC_FLAGS = int(os.environ.get("PEM_ARRAY_NUM_SYNC_FLAGS", "8"))
@@ -26,7 +28,7 @@ ALL_CORES = (1 << NUM_CORES) - 1
 CLOCK_PERIOD_NS = 10
 SETTLE_PS = 1
 RESET_VALUES = {address: 0 for address in range(16)}
-RESET_VALUES.update({CLKDIV: 0x0010, SHIFT_COUNT: 0x0080})
+RESET_VALUES.update({SM_STATUS: SAFE_IDLE | FROZEN_IDLE, CLKDIV: 0x0010, SHIFT_COUNT: 0x0080})
 
 
 def pack(values, width):
@@ -562,7 +564,7 @@ async def test_all_wait_clears_coalesce_and_finish_together(dut):
         await bench.seed_flags(0xFF)
         await bench.execute({core: wait_irq(flag) for core in range(NUM_CORES)})
         await bench.expect_sync(0xFF & ~(1 << flag), False)
-        await bench.expect(SM_STATUS, 0)
+        await bench.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
         await bench.tick(3)
         await bench.expect_sync(0xFF & ~(1 << flag), False)
 
@@ -581,7 +583,7 @@ async def test_wait_group_vs_explicit_writer_uses_smallest_member_id(dut):
                 winner_value = value if explicit < min(waiters) else 0
                 expected = (0xFF & ~(1 << flag)) | (winner_value << flag)
                 await bench.expect_sync(expected, True)
-                await bench.expect(SM_STATUS, 0)
+                await bench.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
 
 
 @cocotb.test(skip=NUM_CORES < 2)
@@ -699,7 +701,7 @@ async def test_winning_irq_set_wait_checks_acknowledgement_on_later_edge(dut):
     await bench.expect_core(0, PC, 0)
     await bench.tick()
     await bench.expect_core(0, PC, 1)
-    await bench.expect_core(0, SM_STATUS, 0)
+    await bench.expect_core(0, SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
     await bench.expect_core(1, PC, 3)
 
 
@@ -712,7 +714,7 @@ async def test_irq_set_wait_halt_resume_preserves_one_time_issue(dut):
     await bench.start((0, 1))
     await bench.tick(2)
     await bench.hold(1)
-    await bench.expect_core(0, SM_STATUS, stalled_status(2, running=False))
+    await bench.expect_core(0, SM_STATUS, stalled_status(2, running=False) | SAFE_IDLE | FROZEN_IDLE | FROZEN_RETAINED)
     await bench.expect_sync(0x20, True)
     await bench.start((1,))
     await bench.tick(2)
@@ -723,7 +725,7 @@ async def test_irq_set_wait_halt_resume_preserves_one_time_issue(dut):
     dut.i_halt_req.value = 0
     await bench.tick()
     await bench.expect_core(0, PC, 1)
-    await bench.expect_core(0, SM_STATUS, 0)
+    await bench.expect_core(0, SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
     await bench.expect_sync(0, False)
 
 
@@ -872,7 +874,7 @@ async def test_reserved_irq_forms_never_change_flags_or_collide(dut):
     for word in (0xC008, 0xC010, 0xC0FF):
         await bench.execute({core: word for core in range(NUM_CORES)})
         await bench.expect_sync(0x69, False)
-        await bench.expect(SM_STATUS, INVALID)
+        await bench.expect(SM_STATUS, INVALID | SAFE_IDLE | FROZEN_IDLE)
 
 
 @cocotb.test()
