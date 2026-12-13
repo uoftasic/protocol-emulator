@@ -28,6 +28,6 @@ test/block-level-tests/L4-PEm-core/synth_pem_core.py
 
 # Deferred PEm core structural coverage
 /test/block-level-tests/L4-PEm-core/structural_coverage/
-
+.surfer/
 .CONTEXT/
 

@@ -33,6 +33,9 @@ RUNNING = 0x0001
 STALLED = 0x0002
 WAITING_SYNC = 0x0004
 INVALID = 0x0008
+SAFE_IDLE = 0x0010
+FROZEN_IDLE = 0x0100
+FROZEN_RETAINED = 0x0200
 NOP = 0xA042  # MOV Y,Y, copy, zero common field.
 WAIT_HIGH_PIN0 = 0x20A0
 CORE_ID = int(os.environ.get("CORE_ID", "0"))
@@ -40,7 +43,7 @@ CLOCK_PERIOD_NS = 10
 SETTLE_PS = 1
 
 RESET_VALUES = {addr: 0 for addr in range(16)}
-RESET_VALUES.update({CLKDIV: 0x0010, SHIFT_COUNT: 0x0080})
+RESET_VALUES.update({CLKDIV: 0x0010, SHIFT_COUNT: 0x0080, SM_STATUS: SAFE_IDLE | FROZEN_IDLE})
 STATE_CSRS = (X, Y, ISR, OSR, PIN_OUT, PIN_DIR)
 CONFIG_VALUES = {
     WRAP: (1 << 10) | (27 << 5) | 3,
@@ -595,7 +598,7 @@ async def wait_until_ps(deadline):
 
 async def seed_invalid(bench):
     await bench.step(mov_word(3, 0, 2))
-    await bench.expect(SM_STATUS, INVALID)
+    await bench.expect(SM_STATUS, INVALID | SAFE_IDLE | FROZEN_IDLE)
 
 
 async def seed_state(bench):
@@ -617,11 +620,11 @@ async def check_timed_instruction(bench, word, expected, delay):
     await bench.expect(SM_STATUS, RUNNING | sticky)
     await bench.tick()
     await bench.expect_state(expected)
-    await bench.expect(SM_STATUS, (RUNNING if delay else 0) | sticky)
+    await bench.expect(SM_STATUS, (RUNNING if delay else (SAFE_IDLE | FROZEN_IDLE)) | sticky)
     for elapsed in range(1, 2 * delay + 1):
         await bench.tick()
         await bench.expect_state(expected)
-        await bench.expect(SM_STATUS, (RUNNING if elapsed < 2 * delay else 0) | sticky)
+        await bench.expect(SM_STATUS, (RUNNING if elapsed < 2 * delay else (SAFE_IDLE | FROZEN_IDLE)) | sticky)
     bench.cover_complete()
 
 
@@ -653,7 +656,8 @@ async def test_configuration_fields_and_reserved_bits(dut):
         (INIT_PC, 0xFFFF, 0x001F),
         (PIN_CTRL, 0xFCFF, 0x0077),
         (SM_CTRL, 0xFFF8, 0x0000),
-        (SM_STATUS, 0xFFF7, 0x0000),
+        (SM_STATUS, 0xFFF7, SAFE_IDLE | FROZEN_IDLE),
+        (SM_STATUS, 0xFFFF, SAFE_IDLE | FROZEN_IDLE),
     ):
         await b.write(address, value)
         await b.expect(address, expected)
@@ -756,7 +760,7 @@ async def test_soft_reset_retains_configuration_and_sticky_event(dut):
             await b.write(SM_CTRL, 0xFFFF)  # RESET wins over STEP and CONT_RUN.
         expected = dict(RESET_VALUES)
         expected.update(CONFIG_VALUES)
-        expected.update({PC: CONFIG_VALUES[INIT_PC], SM_STATUS: INVALID})
+        expected.update({PC: CONFIG_VALUES[INIT_PC], SM_STATUS: INVALID | SAFE_IDLE | FROZEN_IDLE})
         await b.expect_bank(expected)
         assert int(dut.o_virt_out.value) == 0
         assert int(dut.o_virt_outen.value) == 0
@@ -793,7 +797,7 @@ async def test_csr_reads_have_no_side_effects(dut):
     for _ in range(4):
         await b.expect_bank(expected)
         await b.tick()
-    await b.expect(SM_STATUS, INVALID)
+    await b.expect(SM_STATUS, INVALID | SAFE_IDLE | FROZEN_IDLE)
 
 
 @core_test()
@@ -820,11 +824,11 @@ async def test_nop_step_fetch_commit_and_full_delay(dut):
         await b.expect(PC, 0)
         await b.tick()  # One execute enable commits PC.
         await b.expect(PC, 1)
-        await b.expect(SM_STATUS, RUNNING if delay else 0)
+        await b.expect(SM_STATUS, RUNNING if delay else (SAFE_IDLE | FROZEN_IDLE))
         for elapsed in range(1, 2 * delay + 1):
             await b.tick()
             await b.expect(PC, 1)
-            await b.expect(SM_STATUS, RUNNING if elapsed < 2 * delay else 0)
+            await b.expect(SM_STATUS, RUNNING if elapsed < 2 * delay else (SAFE_IDLE | FROZEN_IDLE))
             await b.expect_bank(preserved)
         await b.expect_bank(preserved)
         await b.tick(4)
@@ -865,7 +869,7 @@ async def test_continuous_nop_has_no_extra_fetch_cycle(dut):
             await b.tick()
             commits = 0 if elapsed < 2 else 1 + (elapsed - 2) // period
             await b.expect(PC, commits & 31)
-            await b.expect(SM_STATUS, RUNNING)
+            await b.expect(SM_STATUS, RUNNING | (FROZEN_IDLE if (elapsed - 2) % period == 2 * delay else 0))
             await b.expect(SM_CTRL, CONT_RUN)
         await b.write(SM_CTRL, 0)
         await b.wait_halted()
@@ -896,8 +900,8 @@ async def test_sideset_field_split_and_unselected_pin_retention(dut):
                     dut.i_virt_in.value = elapsed & 0xFF
                     await b.tick()
                     assert int(dut.o_virt_out.value) == expected_pins, "side-set changed in delay"
-                    await b.expect(SM_STATUS, RUNNING if elapsed < 2 * delay else 0)
-                await b.expect(SM_STATUS, 0)
+                    await b.expect(SM_STATUS, RUNNING if elapsed < 2 * delay else (SAFE_IDLE | FROZEN_IDLE))
+                await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
                 await b.expect(Y, 0xA5)
                 await b.expect(PIN_DIR, 0xC3)
                 assert int(dut.o_virt_outen.value) == 0xC3
@@ -917,19 +921,19 @@ async def test_all_reserved_mov_operands_commit_as_invalid_nop(dut):
         if destination not in (3, 7) and operation != 3 and source != 5:
             continue
         await b.write(SM_STATUS, INVALID)
-        await b.expect(SM_STATUS, 0)
+        await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
         old_pc = await b.read(PC)
         old_pins = await b.read(PIN_OUT)
         common = operands & 31
         _, expected_pins = common_effects(common, 2, 3, old_pins)
         await b.step(mov_word(destination, operation, source, common))
         await b.expect(PC, 1 if old_pc == 3 else (old_pc + 1) & 31)
-        await b.expect(SM_STATUS, INVALID)
+        await b.expect(SM_STATUS, INVALID | SAFE_IDLE | FROZEN_IDLE)
         await b.expect(PIN_OUT, expected_pins)
         await b.expect_bank(preserved)
         assert int(dut.o_csr_error.value) == 0, "instruction error is not a CSR error"
     await b.step()
-    await b.expect(SM_STATUS, INVALID)  # Legal NOP must not clear the sticky event.
+    await b.expect(SM_STATUS, INVALID | SAFE_IDLE | FROZEN_IDLE)  # Legal NOP must not clear the sticky event.
 
 
 @core_test()
@@ -941,14 +945,14 @@ async def test_invalid_event_wins_w1c_and_live_status_is_read_only(dut):
     await b.tick()  # Fetch, observed through STEP consumption.
     await b.expect(SM_CTRL, 0)
     await b.write(SM_STATUS, INVALID)  # W1C and a new invalid commit on the same edge.
-    await b.expect(SM_STATUS, INVALID)
+    await b.expect(SM_STATUS, INVALID | SAFE_IDLE | FROZEN_IDLE)
     await b.write(SM_STATUS, 0xFFF7)
-    await b.expect(SM_STATUS, INVALID)
+    await b.expect(SM_STATUS, INVALID | SAFE_IDLE | FROZEN_IDLE)
     await b.write(SM_STATUS, 0xFFFF)
-    await b.expect(SM_STATUS, 0)
+    await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
     b.program[:] = [NOP] * 32
     await b.write(SM_CTRL, CONT_RUN)
-    await b.write(SM_STATUS, 0xFFFF)
+    await b.write(SM_STATUS, 0xFFFF)  # The write's clock is the first fetch enable: EXECUTE, busy.
     await b.expect(SM_STATUS, RUNNING)
     await b.write(SM_CTRL, 0)
     await b.wait_halted()
@@ -969,7 +973,7 @@ async def test_fresh_step_wins_simultaneous_consumption(dut):
     await b.expect(PC, 1)
     await b.tick()
     await b.expect(PC, 2)
-    await b.expect(SM_STATUS, 0)
+    await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
     await b.tick(6)
     await b.expect(PC, 2)
 
@@ -1000,7 +1004,7 @@ async def test_cancel_and_continuous_to_step_block_old_request(dut):
     await b.write(SM_CTRL, STEP)
     await b.write(SM_CTRL, 0)  # Cancellation coincides with the possible fetch edge.
     await b.expect(SM_CTRL, 0)
-    await b.expect(SM_STATUS, 0)
+    await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
     await b.tick(6)
     await b.expect(PC, 0)
     await b.write(SM_CTRL, CONT_RUN)
@@ -1014,7 +1018,7 @@ async def test_cancel_and_continuous_to_step_block_old_request(dut):
     await b.expect(SM_CTRL, 0)
     await b.tick()
     await b.expect(PC, 2)
-    await b.expect(SM_STATUS, 0)
+    await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
 
 
 @core_test()
@@ -1038,7 +1042,7 @@ async def test_local_halt_and_global_freeze_drain_ready_work(dut):
             await b.tick()
             await b.expect(PC, 1)
             await b.expect(PIN_OUT, 1)
-            await b.expect(SM_STATUS, RUNNING if elapsed < 6 else 0)
+            await b.expect(SM_STATUS, RUNNING if elapsed < 6 else (FROZEN_IDLE if external else (SAFE_IDLE | FROZEN_IDLE)))
         await b.tick(4)
         await b.expect(PC, 1)
         await b.expect(SM_CTRL, CONT_RUN if external else 0)
@@ -1048,6 +1052,26 @@ async def test_local_halt_and_global_freeze_drain_ready_work(dut):
             await b.write(SM_CTRL, CONT_RUN)
         await b.tick(2)
         await b.expect(PC, 2)
+
+
+@core_test()
+async def test_safe_idle_ignores_external_halt_request(dut):
+    b = await setup(dut)
+    b.program[:] = [NOP] * 32
+    await b.write(SM_CTRL, CONT_RUN)
+    await b.tick(4)
+    dut.i_halt_req.value = 1
+    await b.tick(2)  # At most one in-flight NOP commits; the next fetch is blocked.
+    halted_pc = await b.read(PC)
+    # External halt drops RUNNING, but CONT_RUN is still set, so SAFE_IDLE stays clear.
+    await b.expect_bank({SM_CTRL: CONT_RUN, PC: halted_pc, SM_STATUS: FROZEN_IDLE})
+    await b.tick(4)
+    await b.expect_bank({SM_CTRL: CONT_RUN, PC: halted_pc, SM_STATUS: FROZEN_IDLE})
+    await b.write(SM_CTRL, 0)  # Local halt clears CONT_RUN, so SAFE_IDLE sets.
+    await b.expect_bank({SM_CTRL: 0, PC: halted_pc, SM_STATUS: SAFE_IDLE | FROZEN_IDLE})
+    dut.i_halt_req.value = 0
+    await b.tick(4)
+    await b.expect_bank({PC: halted_pc, SM_STATUS: SAFE_IDLE | FROZEN_IDLE})
 
 
 @core_test()
@@ -1068,7 +1092,7 @@ async def test_global_hold_preserves_and_coalesces_pending_commands(dut):
     dut.i_halt_req.value = 1
     await b.write(SM_CTRL, STEP | CONT_RUN)
     await b.expect(SM_CTRL, CONT_RUN)
-    await b.expect(SM_STATUS, 0)
+    await b.expect(SM_STATUS, FROZEN_IDLE)
     await b.write(X, 0x5A)  # Safe idle under global hold has no retained work.
     await b.expect(X, 0x5A)
     await b.tick(4)
@@ -1080,7 +1104,7 @@ async def test_global_hold_preserves_and_coalesces_pending_commands(dut):
     await b.tick(3)
     await b.expect(PC, 2)
     await b.expect(SM_CTRL, CONT_RUN)
-    await b.expect(SM_STATUS, 0)
+    await b.expect(SM_STATUS, FROZEN_IDLE)
 
 
 @core_test()
@@ -1123,7 +1147,7 @@ async def test_frozen_blocked_work_blocks_configuration_until_reset(dut):
     await b.expect(PC, 0)
     await b.expect(PIN_OUT, 0)
     await b.write(SM_CTRL, RESET)
-    await b.expect(SM_STATUS, 0)
+    await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
     await b.write(X, 0xA5)
     await b.expect(X, 0xA5)
     await b.write(PIN_CTRL, 0)
@@ -1155,7 +1179,7 @@ async def test_reset_aborts_fetch_commit_and_delay(dut):
             expected_pc = 0 if reset_kind == "full" else 9
             await b.expect(PC, expected_pc)
             await b.expect(SM_CTRL, 0)
-            await b.expect(SM_STATUS, 0)
+            await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
             await b.expect(PIN_OUT, 0)
             await b.expect(SHIFT_COUNT, 0x80)
             await b.tick(12)
@@ -1220,7 +1244,7 @@ async def test_fractional_dividers_all_fractions_have_exact_pin_cadence(dut):
                 ]
                 await wait_until_ps(expected[-1][0] + 2 * SETTLE_PS)
                 assert transitions == expected, (divisor, transitions, expected)
-                await b.expect_bank({PC: 0, PIN_OUT: 0, SM_STATUS: RUNNING})
+                await b.expect_bank({PC: 0, PIN_OUT: 0, SM_STATUS: RUNNING | FROZEN_IDLE})
             finally:
                 monitor.cancel()
             await b.write(SM_CTRL, RESET)
@@ -1250,9 +1274,9 @@ async def test_fractional_divider_step_boundaries_and_idle_phase_retention(dut):
             await b.expect_bank({PC: index, PIN_OUT: index, SM_STATUS: RUNNING})
             await b.tick()
             assert b.cycles - start_cycles == commit_clocks
-            await b.expect_bank({PC: index + 1, PIN_OUT: 1 - index, SM_STATUS: 0})
+            await b.expect_bank({PC: index + 1, PIN_OUT: 1 - index, SM_STATUS: SAFE_IDLE | FROZEN_IDLE})
             await b.tick(rng.randrange(17, 80))
-            await b.expect_bank({PC: index + 1, PIN_OUT: 1 - index, SM_STATUS: 0})
+            await b.expect_bank({PC: index + 1, PIN_OUT: 1 - index, SM_STATUS: SAFE_IDLE | FROZEN_IDLE})
 
 
 @core_test()
@@ -1272,7 +1296,7 @@ async def test_divider_phase_holds_during_frozen_wait_and_resumes_precisely(dut)
         await b.tick()
         enabled_clocks = b.cycles - start_cycles
         credit = (enabled_clocks * 16) % divisor
-        await b.expect(SM_STATUS, blocked_status(1, running=False))
+        await b.expect(SM_STATUS, blocked_status(1, running=False) | SAFE_IDLE | FROZEN_IDLE | FROZEN_RETAINED)
         await b.write(SM_CTRL, STEP)
         await b.tick(37)
         await b.expect_bank({SM_CTRL: STEP, PC: 0, PIN_OUT: 0})
@@ -1285,7 +1309,7 @@ async def test_divider_phase_holds_during_frozen_wait_and_resumes_precisely(dut)
         await b.expect_bank({SM_CTRL: STEP, PC: 0, PIN_OUT: 0})
         await b.tick()
         assert b.cycles - start_cycles == remaining_clocks
-        await b.expect_bank({SM_CTRL: 0, PC: 1, PIN_OUT: 0, SM_STATUS: 0})
+        await b.expect_bank({SM_CTRL: 0, PC: 1, PIN_OUT: 0, SM_STATUS: SAFE_IDLE | FROZEN_IDLE})
 
 
 @core_test()
@@ -1320,7 +1344,7 @@ async def test_divider_phase_reset_and_clkdiv_write_priority(dut):
             pins = (await b.read(PIN_OUT)) ^ 1
             elapsed = await b.step(set_word(0, pins), limit=expected + 2)
             assert elapsed == expected, (divisor, action, elapsed, expected)
-            await b.expect_bank({PIN_OUT: pins, SM_STATUS: 0})
+            await b.expect_bank({PIN_OUT: pins, SM_STATUS: SAFE_IDLE | FROZEN_IDLE})
 
 
 @core_test()
@@ -1345,7 +1369,7 @@ async def test_integer_dividers_exact_pin_cadence_without_drift(dut):
                 for index in range(64)
             ]
             assert transitions == expected, (divisor, transitions, expected)
-            await b.expect_bank({PC: 0, PIN_OUT: 0, SM_STATUS: RUNNING})
+            await b.expect_bank({PC: 0, PIN_OUT: 0, SM_STATUS: RUNNING | FROZEN_IDLE})
         finally:
             monitor.cancel()
         await b.write(SM_CTRL, RESET)
@@ -1373,7 +1397,7 @@ async def test_integer_divider_boundaries_and_idle_step_latency(dut):
                 await b.expect_bank({PC: index, PIN_OUT: index, SM_STATUS: RUNNING})
                 assert len(transitions) == index, "STEP committed before its second enable"
                 await b.tick()
-                await b.expect_bank({PC: index + 1, PIN_OUT: 1 - index, SM_STATUS: 0})
+                await b.expect_bank({PC: index + 1, PIN_OUT: 1 - index, SM_STATUS: SAFE_IDLE | FROZEN_IDLE})
                 assert transitions[-1] == (start_ps + 2 * divisor * period_ps, 1 - index)
                 if index == 0:
                     await b.tick(divisor + 7)
@@ -1415,7 +1439,7 @@ async def test_integer_dividers_delay_and_sideset_pin_timing(dut):
                     elapsed_enables += 2 * delays[index % 4]
                 await wait_until_ps(start_ps + elapsed_enables * divisor * period_ps + 2 * SETTLE_PS)
                 assert transitions == expected, (divisor, sideset_count, transitions, expected)
-                await b.expect_bank({PC: 0, PIN_OUT: side_high << 1, SM_STATUS: RUNNING})
+                await b.expect_bank({PC: 0, PIN_OUT: side_high << 1, SM_STATUS: RUNNING | FROZEN_IDLE})
             finally:
                 monitor.cancel()
             await b.write(SM_CTRL, RESET)
@@ -1530,7 +1554,7 @@ async def test_set_x_y_all_immediates_preserve_other_state(dut):
             expected[PC] = (expected[PC] + 1) & 31
             assert await b.step(set_word(destination, immediate)) == 2
             await b.expect_state(expected)
-            await b.expect(SM_STATUS, 0)
+            await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
 
 
 @core_test()
@@ -1545,7 +1569,7 @@ async def test_set_pins_and_directions_all_bases_and_immediates(dut):
                 expected[PC] = (expected[PC] + 1) & 31
                 assert await b.step(set_word(destination, immediate)) == 2
                 await b.expect_state(expected)
-                await b.expect(SM_STATUS, 0)
+                await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
 
 
 @core_test()
@@ -1596,14 +1620,14 @@ async def test_all_reserved_set_operands_are_atomic_invalid_nops(dut):
             expected[PC] = 3
             assert await b.step(set_word(destination, immediate, common)) == 2 + 2 * delay
             await b.expect_state(expected)
-            await b.expect(SM_STATUS, INVALID)
+            await b.expect(SM_STATUS, INVALID | SAFE_IDLE | FROZEN_IDLE)
             # Observe both retained base selectors using legal pin operations.
             await b.step(mov_word(1, 0, 0))
             await b.expect(X, pin_vector(0x96, 2))
             await b.step(mov_word(0, 0, 2))
             expected_pins = write_pin_vector(0, STATE_SEED[Y], 5, 8) & ~0x30
             await b.expect(PIN_OUT, expected_pins)
-            await b.expect(SM_STATUS, INVALID)
+            await b.expect(SM_STATUS, INVALID | SAFE_IDLE | FROZEN_IDLE)
 
 
 @core_test()
@@ -1629,7 +1653,7 @@ async def test_mov_all_legal_destinations_operations_and_sources(dut):
                     expected[register_destinations[destination]] = value
                 assert await b.step(mov_word(destination, operation, source)) == 2
                 await b.expect_state(expected)
-                await b.expect(SM_STATUS, 0)
+                await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
 
 
 @core_test()
@@ -1641,7 +1665,7 @@ async def test_mov_transforms_all_byte_values(dut):
             assert await b.step(mov_word(1, operation, 6)) == 2
             await b.expect(X, mov_transform(value, operation))
             await b.expect(ISR, value)
-            await b.expect(SM_STATUS, 0)
+            await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
 
 
 @core_test()
@@ -1740,7 +1764,7 @@ async def test_jmp_conditions_all_targets_and_wrap_priority(dut):
                 expected[Y] = (y_value - 1) & 0xFF if condition == 4 else y_value
                 assert await b.step(jmp_word(condition, target)) == 2
                 await b.expect_state(expected)
-                await b.expect(SM_STATUS, 0)
+                await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
 
 
 @core_test()
@@ -1796,7 +1820,7 @@ async def test_mov_pins_and_jmp_pin_sample_at_commit(dut):
                 await b.expect(PC, (old_pc + 1) & 31)
             else:
                 await b.expect(PC, 17 if at_commit & (1 << 5) else (old_pc + 1) & 31)
-            await b.expect(SM_STATUS, 0)
+            await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
 
 
 @core_test()
@@ -1860,7 +1884,7 @@ async def test_reset_suppresses_new_instruction_commits_and_aborts_delay(dut):
                 expected.update({PC: 0 if reset_kind == "full" else 9, SHIFT_COUNT: 0x80})
                 await b.expect_state(expected)
                 await b.expect(SM_CTRL, 0)
-                await b.expect(SM_STATUS, 0)
+                await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
                 await b.tick(10)
                 await b.expect_state(expected)
 
@@ -1876,10 +1900,10 @@ async def test_continuous_set_jmp_decrement_loop_and_mov(dut):
         await b.expect_bank(dict(zip((PC, X, Y), previous)))
         await b.tick()
         await b.expect_bank(dict(zip((PC, X, Y), expected)))
-        await b.expect(SM_STATUS, RUNNING)
+        await b.expect(SM_STATUS, RUNNING | FROZEN_IDLE)
         previous = expected
     await b.write(SM_CTRL, 0)
-    await b.expect(SM_STATUS, 0)
+    await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
     await b.tick(6)
     await b.expect_bank(dict(zip((PC, X, Y), previous)))
 
@@ -1898,7 +1922,7 @@ async def test_rejected_csr_write_does_not_change_mov_source_or_commit(dut):
         await b.expect(address, 0xA5)
         await b.expect(PC, 1)
         await b.expect(SHIFT_COUNT, 0 if destination == 6 else 0x80)
-        await b.expect(SM_STATUS, 0)
+        await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
 
 
 @core_test()
@@ -1921,7 +1945,7 @@ async def test_fractional_divider_jmp_decrements_once_and_drains_delay(dut):
         await b.tick()
         await b.expect(X, 1)
         await b.expect(PC, 13)
-        await b.expect(SM_STATUS, RUNNING if elapsed < 21 else 0)
+        await b.expect(SM_STATUS, RUNNING if elapsed < 21 else (SAFE_IDLE | FROZEN_IDLE))
     await b.tick(20)
     await b.expect(X, 1)
     await b.expect(PC, 13)
@@ -1938,11 +1962,11 @@ async def begin_instruction(bench, word, command=STEP):
     return before
 
 
-async def check_stall(bench, before, cause, clocks=3, running=True):
+async def check_stall(bench, before, cause, clocks=3, running=True, idle=0):
     events = len(bench.events)
     for _ in range(clocks):
         await bench.expect_state(before)
-        await bench.expect(SM_STATUS, blocked_status(cause, running))
+        await bench.expect(SM_STATUS, blocked_status(cause, running) | idle)
         await bench.tick()
     await bench.expect_state(before)
     assert len(bench.events) == events, "stalled instruction produced an effect"
@@ -1951,11 +1975,11 @@ async def check_stall(bench, before, cause, clocks=3, running=True):
 async def check_delay(bench, expected, delay):
     events = len(bench.events)
     await bench.expect_state(expected)
-    await bench.expect(SM_STATUS, RUNNING if delay else 0)
+    await bench.expect(SM_STATUS, RUNNING if delay else SAFE_IDLE | FROZEN_IDLE)
     for elapsed in range(1, 2 * delay + 1):
         await bench.tick()
         await bench.expect_state(expected)
-        await bench.expect(SM_STATUS, RUNNING if elapsed < 2 * delay else 0)
+        await bench.expect(SM_STATUS, RUNNING if elapsed < 2 * delay else SAFE_IDLE | FROZEN_IDLE)
         assert len(bench.events) == events, "delay repeated an external request"
     bench.cover_complete()
 
@@ -2004,7 +2028,7 @@ async def test_wait_pin_all_polarities_indices_and_input_bases(dut):
                 await check_delay(b, expected, 2)
                 # A condition satisfied at the first execute attempt adds no wait tick.
                 assert await b.step(wait_word(polarity, 1, index)) == 2
-                await b.expect(SM_STATUS, 0)
+                await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
 
 
 @core_test()
@@ -2069,7 +2093,7 @@ async def test_remaining_reserved_operands_are_atomic_invalid_nops(dut):
             expected = {**before, PC: 3 if before[PC] == 31 else before[PC] + 1, PIN_OUT: 0xE5}
             assert await b.step((opcode << 13) | (25 << 8) | operands) == 4
             await b.expect_state(expected)
-            await b.expect(SM_STATUS, INVALID)
+            await b.expect(SM_STATUS, INVALID | SAFE_IDLE | FROZEN_IDLE)
             tested += 1
     assert tested == 1056
 
@@ -2097,7 +2121,7 @@ async def test_out_all_destinations_counts_directions_and_pin_bases(dut):
                         expected.update({ISR: value, SHIFT_COUNT: (count << 4) | count})
                     assert await b.step(out_word(destination, count)) == 2
                     await b.expect_state(expected)
-                    await b.expect(SM_STATUS, 0)
+                    await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
 
 
 @core_test()
@@ -2117,7 +2141,7 @@ async def test_in_all_sources_counts_directions_and_pin_bases(dut):
                                      SHIFT_COUNT: count, PC: (expected[PC] + 1) & 31})
                     assert await b.step(in_word(source, count)) == 2
                     await b.expect_state(expected)
-                    await b.expect(SM_STATUS, 0)
+                    await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
 
 
 @core_test()
@@ -2203,7 +2227,7 @@ async def test_pull_condition_block_fallback_and_autopull_fence(dut):
                             if required:
                                 expected.update({OSR: result, SHIFT_COUNT: before[SHIFT_COUNT] & 15})
                             await b.expect_state(expected)
-                            await b.expect(SM_STATUS, 0)
+                            await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
                             assert b.events[start:] == (expected_events if required else [])
 
 
@@ -2236,7 +2260,7 @@ async def test_push_condition_block_drop_and_full_byte_transfer(dut):
                         if required:
                             expected.update({ISR: 0, SHIFT_COUNT: before[SHIFT_COUNT] & 0xF0})
                         await b.expect_state(expected)
-                        await b.expect(SM_STATUS, 0)
+                        await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
                         assert b.events[start:] == (expected_events if required else [])
 
 
@@ -2524,13 +2548,16 @@ async def test_every_stall_family_freezes_and_resumes_retained_work(dut):
                 await b.expect(SM_CTRL, CONT_RUN)
             else:
                 await b.write(SM_CTRL, 0)
-            await check_stall(b, before, cause, running=False)
+            await check_stall(
+                b, before, cause, running=False,
+                idle=(FROZEN_IDLE | FROZEN_RETAINED) if external else SAFE_IDLE | FROZEN_IDLE | FROZEN_RETAINED,
+            )
             await b.write(SHIFT_CTRL, 0, rejected=True)
             b.program[before[PC]] = set_word(1, 7)  # Resuming must execute the captured word.
             release_blocked_instruction(b, family)
             await b.tick(4)
             await b.expect_state(before)
-            await b.expect(SM_STATUS, 0)
+            await b.expect(SM_STATUS, (FROZEN_IDLE | FROZEN_RETAINED) if external else SAFE_IDLE | FROZEN_IDLE | FROZEN_RETAINED)
             assert len(b.events) == start
             if external:
                 dut.i_halt_req.value = 0
@@ -2544,7 +2571,7 @@ async def test_every_stall_family_freezes_and_resumes_retained_work(dut):
                     await b.tick()
                     await b.expect_state(expected)
                 await b.write(SM_CTRL, 0)
-                await b.expect(SM_STATUS, 0)
+                await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
             else:
                 await check_delay(b, expected, common & 7)
             assert b.events[start:] == events
@@ -2559,7 +2586,7 @@ async def test_halt_before_irq_issue_suppresses_set_until_resume(dut):
     await b.expect_state(before)
     assert b.events == []
     await b.tick(4)
-    await b.expect(SM_STATUS, 0)
+    await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE | FROZEN_RETAINED)
     await b.write(SM_CTRL, STEP)
     await b.tick()
     assert b.events == [('irq', (3, 1, 0))]
@@ -2567,7 +2594,7 @@ async def test_halt_before_irq_issue_suppresses_set_until_resume(dut):
     b.flags = 0
     await b.tick()
     await b.expect(PC, 1)
-    await b.expect(SM_STATUS, 0)
+    await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
     assert b.events == [('irq', (3, 1, 0))]
 
 
@@ -2617,7 +2644,7 @@ async def test_reset_suppresses_all_same_edge_link_and_sync_effects(dut):
             expected.update({SHIFT_COUNT: 0x80, PC: 0 if kind == "full" else 9})
             await b.expect_state(expected)
             await b.expect(SM_CTRL, 0)
-            await b.expect(SM_STATUS, 0)
+            await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
             await b.tick(12)
             await b.expect_state(expected)
             assert b.events[start:] == []
@@ -2637,7 +2664,7 @@ async def test_reset_after_irq_issue_aborts_wait_without_undoing_flag_write(dut)
         await check_stall(b, before, 2)
         await apply_core_reset(b, kind)
         await b.tick(10)
-        await b.expect_bank({SM_STATUS: 0, SM_CTRL: 0, PIN_OUT: 0, SHIFT_COUNT: 0x80, PC: 0})
+        await b.expect_bank({SM_STATUS: SAFE_IDLE | FROZEN_IDLE, SM_CTRL: 0, PIN_OUT: 0, SHIFT_COUNT: 0x80, PC: 0})
         assert b.flags == 1 << index
         assert b.events[start:] == [('irq', (index, 1, 0))]
         # A subsequent instruction must start with a fresh issue phase.
@@ -2649,7 +2676,7 @@ async def test_reset_after_irq_issue_aborts_wait_without_undoing_flag_write(dut)
         b.flags = 0
         await b.tick()
         await b.expect(PC, 1)
-        await b.expect(SM_STATUS, 0)
+        await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
 
 
 @core_test()
@@ -2743,7 +2770,7 @@ async def test_step_queued_during_every_stall_waits_for_commit_and_full_delay(du
         await b.tick()
         expected.update({X: 7, PC: (next_pc + 1) & 31, PIN_OUT: expected[PIN_OUT] & 0x3F})
         await b.expect_state(expected)
-        await b.expect(SM_STATUS, 0)
+        await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
         await b.tick(6)
         await b.expect_state(expected)
         assert b.events[start:] == events
@@ -2885,7 +2912,7 @@ async def test_continuous_program_exercises_complete_isa_and_external_endpoints(
     await b.tick(2)
     await b.expect_bank({PC: 13, X: CORE_ID, PIN_OUT: 6, SHIFT_COUNT: 0x80})
     await b.write(SM_CTRL, 0)
-    await b.expect(SM_STATUS, 0)
+    await b.expect(SM_STATUS, SAFE_IDLE | FROZEN_IDLE)
     assert b.events == [('tx', 0xA6), ('rx', 0xA5), ('irq', (3, 1, 0)),
                         ('irq', (3, 0, 1)), ('irq', (index, 1, 0))]
 
@@ -2925,7 +2952,7 @@ async def test_free_running_clock_advances_during_csr_reads_and_host_waits(dut):
     halted_cycles = b.cycles
     await Timer(3 * CLOCK_PERIOD_NS, unit="ns")
     assert b.cycles - halted_cycles == 3, "halt stopped the system clock"
-    await b.expect_bank({PC: 6, SM_STATUS: 0})
+    await b.expect_bank({PC: 6, SM_STATUS: SAFE_IDLE | FROZEN_IDLE})
 
 
 @core_test()
@@ -2958,11 +2985,11 @@ async def test_continuous_full_isa_sanity_during_host_wait(dut):
     assert b.flags == 0
     await b.expect_bank({
         PC: 0, X: 0xFF, Y: CORE_ID, ISR: 0, OSR: 0,
-        SHIFT_COUNT: 0x80, PIN_OUT: data[-1], SM_STATUS: RUNNING,
+        SHIFT_COUNT: 0x80, PIN_OUT: data[-1], SM_STATUS: RUNNING | FROZEN_IDLE,
     })
     await b.write(SM_CTRL, 0)
     await Timer(10 * CLOCK_PERIOD_NS, unit="ns")
-    await b.expect_bank({PC: 0, PIN_OUT: data[-1], SM_STATUS: 0})
+    await b.expect_bank({PC: 0, PIN_OUT: data[-1], SM_STATUS: SAFE_IDLE | FROZEN_IDLE})
     assert b.events == expected_events
 
 
