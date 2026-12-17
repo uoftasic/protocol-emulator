@@ -10,6 +10,7 @@ TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(CURDIR)/../src
 PROJECT_SOURCES = project.v \
 	L1-PEm-system/pem_system.sv \
+	L1-PEm-system/L2-temp-programmer/temp_uart_programmer.sv \
 	L1-PEm-system/L2-PEm-link/pem_link_stub.sv \
 	L1-PEm-system/L2-uart-controller/uart-controller.sv \
 	L1-PEm-system/L2-PEm-engine/pem_engine.sv \

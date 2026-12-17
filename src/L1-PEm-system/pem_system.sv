@@ -6,7 +6,7 @@
 //   * PHY pins        <-> pem_engine GPIO mapping table (i_phy_in / o_phy_out / o_phy_outen)
 //   * SPI pins        <-> pem_link (stub until the PEm Link IP is delivered)
 //   * pem_link        <-> pem_engine core-array TX/RX FIFOs (direction swap, see below)
-//   * UART            -> uart_controller (TX/RX data not consumed yet, see programmer placeholder)
+//   * UART            -> uart_controller -> temp_uart_programmer (TEMPORARY) -> engine CSR/IMEM ports
 //
 // Resets
 //   * i_rst_n is the raw Tiny Tapeout reset (active low, asynchronous to clk).
@@ -54,9 +54,20 @@ module pem_system #(
 
     // -------------------- Internal signals --------------------
 
-    // Engine programmer side (tied off below)
+    // Engine programmer side (driven by the temporary programmer, u_prog)
     logic [15:0]                eng_csr_dout;
     logic                       eng_all_cores_halted;
+
+    logic [7:0]                 prog_csr_addr;
+    logic [15:0]                prog_csr_din;
+    logic                       prog_csr_wren;
+    logic [4:0]                 prog_imem_addr;
+    logic [15:0]                prog_imem_din;
+    logic                       prog_imem_wren;
+
+    // UART TX request from the temporary programmer
+    logic [7:0]                 prog_tx_data;
+    logic                       prog_tx_en;
 
     // Engine core-array FIFOs (engine port names; the link side is swapped, see u_link)
     logic [NUM_CORES-1:0]       eng_tx_fifo_ready;
@@ -88,8 +99,7 @@ module pem_system #(
 
     // -------------------- PEm engine --------------------
 
-    // Placeholder: programmer adapter not defined (B9). With these tied off,
-    // synthesis removes most of the engine.
+    // Programmer CSR and IMEM ports are driven by the temporary UART programmer (u_prog).
     // Link CSR bank is stubbed: i_link_csr_dout and i_link_csr_error are tied off.
     pem_engine #(
         .NUM_CORES (NUM_CORES),
@@ -99,16 +109,16 @@ module pem_system #(
         .clk                  (clk),
         .rst                  (rst),
 
-        .i_csr_addr           (8'd0),
-        .i_csr_din            (16'd0),
-        .i_csr_wren           (1'b0),
+        .i_csr_addr           (prog_csr_addr),
+        .i_csr_din            (prog_csr_din),
+        .i_csr_wren           (prog_csr_wren),
         .o_csr_dout           (eng_csr_dout),
 
         .o_all_cores_halted   (eng_all_cores_halted),
 
-        .i_imem_addr          (5'd0),
-        .i_imem_din           (16'd0),
-        .i_imem_wren          (1'b0),
+        .i_imem_addr          (prog_imem_addr),
+        .i_imem_din           (prog_imem_din),
+        .i_imem_wren          (prog_imem_wren),
 
         // Core-array FIFOs: the link drives the TX side, see the swap note at u_link
         .i_tx_fifo_data       (link_rx_data),
@@ -182,7 +192,6 @@ module pem_system #(
 
     // -------------------- UART --------------------
 
-    // TX and RX data are not consumed yet; the programmer adapter (B9) will use them.
     uart_controller #(
         .CLK_PER_BIT (434)                      // 50 MHz / 115200
     ) u_uart (
@@ -193,21 +202,47 @@ module pem_system #(
         .i_uart_rx  (i_uart_rx),
         .o_uart_tx  (o_uart_tx),
 
-        .i_tx_data  (8'd0),
-        .i_tx_en    (1'b0),
+        .i_tx_data  (prog_tx_data),
+        .i_tx_en    (prog_tx_en),
         .o_tx_busy  (uart_tx_busy),
 
         .o_rx_data  (uart_rx_data),
         .o_rx_ready (uart_rx_ready)
     );
 
+    // -------------------- Temporary programmer --------------------
+
+    // TEMPORARY: UART byte protocol to engine CSR/IMEM accesses. It is a placeholder
+    // until the programmer command framing is specified; see the module header in
+    // L2-temp-programmer/temp_uart_programmer.sv.
+    temp_uart_programmer u_prog (
+        .clk         (clk),
+        .rst         (rst),
+
+        .i_rx_data   (uart_rx_data),
+        .i_rx_ready  (uart_rx_ready),
+
+        .o_tx_data   (prog_tx_data),
+        .o_tx_en     (prog_tx_en),
+        .i_tx_busy   (uart_tx_busy),
+
+        .o_csr_addr  (prog_csr_addr),
+        .o_csr_din   (prog_csr_din),
+        .o_csr_wren  (prog_csr_wren),
+        .i_csr_dout  (eng_csr_dout),
+
+        .o_imem_addr (prog_imem_addr),
+        .o_imem_din  (prog_imem_din),
+        .o_imem_wren (prog_imem_wren)
+    );
+
     // -------------------- Unused outputs --------------------
 
-    wire _unused = &{eng_csr_dout, eng_all_cores_halted,
+    wire _unused = &{eng_all_cores_halted,
                      eng_tx_fallback_event, eng_rx_drop_event,
                      eng_link_csr_addr, eng_link_csr_din, eng_link_csr_wren,
                      link_st_hdr_err, link_st_nack_cnt, link_st_rx_level, link_st_tx_level,
-                     uart_tx_busy, uart_rx_data, uart_rx_ready, 1'b0};
+                     1'b0};
 
 endmodule
 
