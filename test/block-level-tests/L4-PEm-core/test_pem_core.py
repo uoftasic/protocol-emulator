@@ -1,6 +1,6 @@
 """Black-box regression for the complete PEm core ISA, CSRs, and sequencing.
 
-Expectations come from .CONTEXT/CONTEXT.md, baseline v0.8. All DUT access is
+Expectations come from the PEm architecture specification (v0.8). All DUT access is
 through public ports, including architectural register reads through CSR.
 Run `make` with the core and clock_divider RTL.
 Use `make coverage` for functional coverage.

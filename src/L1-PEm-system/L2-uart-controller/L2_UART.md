@@ -2,8 +2,8 @@
 
 `uart_controller` ([uart-controller.sv](uart-controller.sv)) is a
 parameterized UART transmitter and receiver in a single clock domain. It is
-not connected to the top level (`src/project.v`) yet; it will be wired in
-through `L1-PEm-system`.
+instantiated by `pem_system` (L1) on the `UART_RX`/`UART_TX` pins at 115200
+baud. The programmer adapter does not consume its TX or RX data yet.
 
 ## Frame format
 

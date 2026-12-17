@@ -41,7 +41,7 @@ The extension uses Surfer's browser build, which does not discover local
 `.surfer/decoders` TOML files. Text is therefore embedded in the waveform as
 packed ASCII vectors. It is generated from the same TOML instruction tables
 used by desktop Surfer, so both paths share the opcode/operand definitions.
-Rebuild and regenerate older waveforms to obtain the text traces.
+Regenerate the waveform to obtain the text traces.
 
 If your extension exposes **File -> Open command file**, load
 `.surfer/pem_core_vscode.sucl` with an empty signal panel. It adds the text traces
@@ -67,7 +67,7 @@ For a longer program covering the entire ISA, replace the filter with
 
 ## Decode an existing waveform in desktop Surfer
 
-The `PEm` format also works with older core waveforms that lack the new probes:
+The `PEm` format also works on waveforms without the `pem_core_wave` aliases:
 
 1. Add `pem_core.instruction` to the signal panel.
 2. Right-click its row and select the `PEm` format.

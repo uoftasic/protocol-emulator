@@ -124,7 +124,7 @@ L1 adapter.
 | 0x6C | LINK_DIAG | RW1C | [N-1:0] TX fallback sticky per SM; [7:4] RX drop sticky per SM (bit 4+s). Write 1 clears. Fed by the engine's `o_tx_fallback_event` (NOBLOCK PULL fallback) and `o_rx_drop_event` (NOBLOCK PUSH drop) pulses; held by the Link/L1 adapter. PEm Link has no diagnostic ports. Not an error. |
 | 0x6D-0x6F | Reserved | - | Link CSR owner: read 0; writes rejected through `i_link_csr_error` (sets CORE_STATUS[2]). |
 
-Link registers are owned by PEm Link and the L1 adapter, not the engine. The engine decodes 0x60-0x6F, forwards the low four address bits, write data, and a write strobe on the Link CSR port, and returns the Link readback. The engine does not reject any 0x60-0x6F write. SM blocks s >= NUM_CORES read 0 and reject writes through `i_link_csr_error`. The RW-while-retained rule for cores does not apply to Link CSRs. Port timing: readback on `i_link_csr_dout` is combinational, in the same cycle as `o_link_csr_addr`. `i_link_csr_error` is a one-cycle pulse registered by the Link CSR owner, like the core and sync CSR errors; it sets CORE_STATUS[2].
+SM blocks s >= NUM_CORES read 0 and reject writes through `i_link_csr_error`. The RW-while-retained rule for cores does not apply to Link CSRs. Port timing: readback on `i_link_csr_dout` is combinational, in the same cycle as `o_link_csr_addr`. `i_link_csr_error` is a one-cycle pulse registered by the Link CSR owner; it sets CORE_STATUS[2].
 
 ## Write gating
 
@@ -167,22 +167,19 @@ The engine exposes the Link side as ports. L1-PEm-system must supply the rest:
    reset as `rst_n = !rst`.
 2. **Link CSR owner.** Decode `o_link_csr_addr` (0x60-0x6F local index),
    implement the Link registers in the layout in [Link CSR layout](#link-csr-layout-0x60-0x6f-owned-by-pem-link--l1), and
-   return readback on `i_link_csr_dout`. Raise `i_link_csr_error` for writes to
-   reserved addresses (0x6D-0x6F) and SM-index blocks at or above NUM_CORES.
-   Port timing: readback on `i_link_csr_dout` is combinational, in the same
-   cycle as `o_link_csr_addr`. `i_link_csr_error` is a one-cycle pulse
-   registered by the Link CSR owner, like the core and sync errors. It sets
-   CORE_STATUS[2].
-3. **`sm_rst` stretch.** On `o_soft_reset`, hold per-SM link reset high for at
-   least one MISO byte time (256 clk at the slowest divider). Full reset clears
-   the stretch.
+   return readback on `i_link_csr_dout`, with the port timing given in the Link
+   CSR section. Raise `i_link_csr_error` for writes to reserved addresses
+   (0x6D-0x6F) and SM-index blocks at or above NUM_CORES.
+3. **`sm_rst` stretch.** On `o_soft_reset`, hold per-SM link reset high for 1024
+   clk (chosen to exceed one MISO byte time, 256 clk at the slowest divider).
+   Full reset clears the stretch.
 4. **LINK_DIAG sticky bits.** Set the per-SM TX fallback and RX drop bits (0x6C)
    from `o_tx_fallback_event` and `o_rx_drop_event`. Write-1-to-clear. These
    bits do not set CORE_STATUS[2].
 5. **Synchronized reset.** Drive `rst` from a flop output.
 
-The UART programmer adapter (framing, IMEM write sequence, CSR packets) is above
-this block and out of scope for this project.
+The UART programmer adapter (framing, IMEM write sequence, CSR packets) sits in
+L1, above this block. It is not yet implemented.
 
 ## Tests
 
