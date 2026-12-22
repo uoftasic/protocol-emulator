@@ -5,9 +5,14 @@ module owner; every claim cites the section of
 [`docs/pem-link_documentation.md`](../../../docs/pem-link_documentation.md) it
 rests on.
 
-**Status:** 58 tests, 57 pass, 0 fail, 1 skip (see [Test accounting](#test-accounting)).
-Verified across N = 2/3/4, both modes, clk = 12/30/50 MHz, all four SCLK
-dividers and all three MISO sample delays.
+**Status:** 58 tests, 57 pass, 0 fail, 1 skip at N = 4; 58/58 at N = 2 and 3
+(see [Test accounting](#test-accounting)). Verified across N = 2/3/4, both modes,
+clk = 12/30/50 MHz, all four SCLK dividers and all three MISO sample delays.
+
+**Update:** all three defects in §1 were fixed in `7581ff5` ("Implement
+st_hdr_err and skip ss >= N records in pem_link_rx"). The four gap-register tests
+(`FRM-03`, `FRM-04`, `FRM-05`, `STS-01`) now assert the requirement directly, and
+`STS-01` also covers saturation at 255. No gap-register entries remain open.
 
 The specification is the single source of truth. Tests are derived from it, never
 from the RTL, so a failing test is a bug report against `src/` rather than a test
@@ -15,9 +20,12 @@ to relax. Nothing under `src/` has been modified.
 
 ---
 
-## 1. Confirmed RTL defects
+## 1. Confirmed RTL defects (all fixed in `7581ff5`)
 
-### 1.1 `st_hdr_err` is not implemented
+Kept as the record of what the bench found. The `pem_link_rx.sv` line numbers
+refer to the RTL before the fix.
+
+### 1.1 `st_hdr_err` is not implemented — fixed
 
 `pem_link_rx.sv:85-86`
 
@@ -35,14 +43,14 @@ Required by:
 - §2.6 — "Saturates at 255; does not wrap"
 - §2.5 — `clr_hdr_err` is a "single-cycle pulse; clears `st_hdr_err`"
 
-Recorded by `FRM-03`, `FRM-04`, `STS-01` (and `FRM-05`), which raise
-`SpecNotImplemented`. Verilator lint also reports `UNUSEDSIGNAL` for
-`clr_hdr_err`.
+Recorded by `FRM-03`, `FRM-04`, `STS-01` (and `FRM-05`), which raised
+`SpecNotImplemented` until the fix and now assert the counter. Verilator lint
+also reported `UNUSEDSIGNAL` for `clr_hdr_err`.
 
 Impact: the CSR cannot see MISO framing errors at all, so a mis-clocked or
 corrupted link is indistinguishable from a healthy one.
 
-### 1.2 The `ss >= N` record skip is not implemented
+### 1.2 The `ss >= N` record skip is not implemented — fixed
 
 `pem_link_rx.sv:185` tests only the header prefix and the length code:
 
@@ -55,10 +63,11 @@ if(shift_valid && shift_databus[7:6] == 2'b10 && shift_databus[3:0] < 4'd12) sta
 Required by §4.5 rule 1 — "With `ss >= N` the whole record is skipped using its
 length code", and the format error increments `st_hdr_err`.
 
-Recorded by `FRM-05`, which runs at N = 1/2/3 and is skipped at N = 4 because
+Recorded by `FRM-05`, which runs at N = 1/2/3 (and now passes at each) and is
+skipped at N = 4 because
 §4.5 notes `ss >= N` "cannot occur" there (`ss` is a 2-bit field).
 
-### 1.3 SM index storage is sized to `N` but fed a fixed 2-bit field
+### 1.3 SM index storage is sized to `N` but fed a fixed 2-bit field — fixed
 
 `pem_link_rx.sv:61`, `:152`, `:153`
 
@@ -91,8 +100,10 @@ simulation can be relied on there: synthesis may write FIFO 0, optimise the inde
 away, or infer a latch. `FRM-05` therefore also checks `st_hdr_err`, so the N = 3
 case cannot masquerade as a pass.
 
-**Until this is fixed, N = 4 is the only safe instantiation,** and that
-constraint is not recorded anywhere.
+~~Until this is fixed, N = 4 is the only safe instantiation.~~ No longer
+applies: `7581ff5` implements the `ss >= N` path and masks everything indexed by
+the SM field while such a record is skipped, so the truncated index is never
+used. `FRM-05` passes at N = 1, 2 and 3.
 
 **Suggested direction** (owner's call): make the SM index 2 bits unconditionally,
 since it holds a 2-bit protocol field and its width should not track `N`, and
@@ -170,8 +181,8 @@ reset) and the §6 pause rules including every documented exit path.
   round-robin, largest-encodable-length selection (§4.6), `C[s]` and its wrap,
   TX FIFO and `tx_ready` backpressure (§4.3), `0x00` padding on `sm_clr` (§7),
   `st_tx_level` (§2.6). This is roughly half the module and needs its own plan.
-- **`st_nack_cnt` saturation** is written (`STS-04`) but `st_hdr_err` saturation
-  cannot be tested until 1.1 lands.
+- ~~`st_hdr_err` saturation cannot be tested until 1.1 lands.~~ Now covered by
+  `STS-01`, alongside `st_nack_cnt` saturation in `STS-04`.
 - **Structural coverage is unmeasured.** See [Tooling](#7-tooling).
 
 **Partially covered.** Mode 1 is exercised by nine tests but the
@@ -180,18 +191,18 @@ a mode-1 timing-dependent prediction bug could still hide there.
 
 ### Test accounting
 
-| | Count |
-| --- | --- |
-| Test functions | 58 |
-| Pass | 57 |
-| Fail | 0 |
-| Skip | 1 |
+| N | Pass | Fail | Skip |
+| --- | --- | --- | --- |
+| 4 (default) | 57 | 0 | 1 |
+| 3 | 58 | 0 | 0 |
+| 2 | 58 | 0 | 0 |
+| 1 | 54 | 0 | 4 |
 
-Three of the 57 "passes" are gap-register tests that raise
-`SpecNotImplemented` — they record defect 1.1 rather than verify a requirement.
-The single skip is `FRM-05` at N = 4, where §4.5 states the stimulus cannot
-exist. So: **54 requirements verified, 3 known-unimplemented, 1 unreachable at
-the default configuration.**
+The skip at N = 4 is `FRM-05`, where §4.5 states the stimulus cannot exist. At
+N = 1 the four skips are the tests that need a second SM (`SEQ-09`, `BUF-06`,
+`RST-08`, `BUF-12`). Every pass now verifies a requirement: the gap-register
+tests that used to pass by raising `SpecNotImplemented` assert directly since
+`7581ff5`.
 
 ### Why the passes are trustworthy
 

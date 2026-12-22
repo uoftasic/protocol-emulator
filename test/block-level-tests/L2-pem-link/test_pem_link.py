@@ -28,38 +28,37 @@ A consequence worth stating plainly: a failing test here is a bug report against
 ``src/``, not a test to be relaxed. A test may only be loosened by quoting the
 specification clause that permits the RTL's behaviour - see RST-03, where
 section 7 explicitly allows two outcomes. RTL file:line references appear only
-in the gap register below, to say why a test is expected to fail today.
+in the gap register below, to say why a test is expected to fail.
 
 Nothing in ``src/`` is modified by this bench.
 
 Gap register: specification requirements the RTL does not yet meet
 ------------------------------------------------------------------
-Each entry is marked ``expect_fail`` and flips to passing when the RTL is fixed,
-at which point the marker must be removed. This list is the authoritative record
-of where the implementation lags the architecture.
+This list is the authoritative record of where the implementation lags the
+architecture. A test for an open entry raises ``SpecNotImplemented``, which its
+``expect_error`` accepts; when the RTL is fixed, the raise becomes a plain
+assert and ``expect_error`` is dropped.
 
-1. **Format-error counting (section 4.5 rule 1, section 2.6).** The spec requires
-   any non-header value, a reserved length code, or ``ss >= N`` to increment
-   ``st_hdr_err``, which saturates at 255 and is cleared by ``clr_hdr_err``.
-   Not implemented: ``pem_link_rx.sv:85-86`` ties ``st_hdr_err`` to zero and
-   ``clr_hdr_err`` is never read.
-   Affects FRM-03, FRM-04, FRM-05, STS-01.
-2. **Absent-SM records (section 4.5 rule 1).** The spec requires a header with
-   ``ss >= N`` to have its whole record skipped using its length code.
-   Not implemented: ``pem_link_rx.sv:185`` never compares ``ss`` against ``N``.
-   Affects FRM-05.
-(Only the two entries above are open. An earlier draft of this bench listed a
+**No entries are open.** Closed entries, kept for the record:
+
+1. **Format-error counting (section 4.5 rule 1, section 2.6).** ``st_hdr_err``
+   was tied to zero and ``clr_hdr_err`` was never read. Implemented in
+   ``7581ff5``. FRM-03, FRM-04, FRM-05 and STS-01 now assert it directly, and
+   STS-01 also covers saturation at 255.
+2. **Absent-SM records (section 4.5 rule 1).** A header with ``ss >= N`` was
+   parsed into whichever FIFO the truncated index named (at N = 2, another
+   SM's). Implemented in ``7581ff5``. FRM-05 asserts the skip at N < 4.
+(An earlier draft of this bench also listed a
 third, claiming the clocks free-run for a byte after reset; that was a misreading
 of the reset concatenation in ``pem_link_clk.sv``, where the set bit belongs to
 ``clk1_run`` and ``running`` does reset to 0. TIM-04a asserts the requirement and
 passes.)
 
-Because there is no observable header-error counter, a format error has no
-positive proxy on the top-level ports at all. Each affected test is therefore
-split in two: a *passing* test asserting the observable consequence (the byte is
-not accepted - level unchanged, no NACK) and a separate ``expect_fail`` test
-asserting the counter itself. The second flips to passing, and must then have
-``expect_fail`` removed, once the counter lands.
+Each format-error test is split in two: one asserting the observable
+consequence (the byte is not accepted - level unchanged, no NACK) and a
+companion asserting ``st_hdr_err`` itself. The split dates from when the counter
+was unimplemented; it is kept because the two halves fail for different
+reasons.
 
 Simulator note
 --------------
@@ -1147,8 +1146,8 @@ async def test_frm02_header_sweep_every_sm_and_length_code(dut):
 async def test_frm03_reserved_length_code_is_not_accepted(dut):
     """FRM-03: a reserved length code (12..15) is not treated as a header.
 
-    This asserts the observable consequence only. The spec also requires
-    st_hdr_err to increment, which the RTL does not implement - see
+    This asserts the observable consequence only. The st_hdr_err increment the
+    spec also requires is asserted by
     ``test_frm03_reserved_length_code_increments_hdr_err``.
     """
     bench = await setup(dut)
@@ -1166,21 +1165,19 @@ async def test_frm03_reserved_length_code_is_not_accepted(dut):
         "a reserved length code produced a NACK")
 
 
-@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps",
-             expect_error=SpecNotImplemented)
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
 async def test_frm03_reserved_length_code_increments_hdr_err(dut):
-    """FRM-03 (gap register 1): st_hdr_err counts a reserved length code.
+    """FRM-03: st_hdr_err counts a reserved length code.
 
     Section 4.5 rule 1: "a reserved length code (12-15) ... is a format error
     and increments st_hdr_err". Section 2.6 defines the counter.
 
-    Unimplemented: pem_link_rx.sv:85-86 ties st_hdr_err to 0. When that lands,
-    replace the raise with a plain assert and drop expect_error.
+    Formerly gap register 1, closed by 7581ff5.
     """
     bench = await setup(dut)
 
-    # Positive control: plain asserts, so a bench fault fails the test rather
-    # than masquerading as the expected gap. See SpecNotImplemented.
+    # Positive control: prove the link runs and the stimulus lands, so a
+    # st_hdr_err failure below is about the counter and not the bench.
     control = [0xC1, 0xC2]
     await bench.send(make_record(sm=0, seq=0, payload=control))
     assert await bench.pop_rx(0, len(control)) == control, (
@@ -1190,17 +1187,17 @@ async def test_frm03_reserved_length_code_increments_hdr_err(dut):
         f"st_hdr_err = {bench.hdr_err()} before any bad byte was sent")
 
     await bench.send([make_header(sm=0, code=LENGTH_CODE_RESERVED_MIN)])
-    if bench.hdr_err() != 1:
-        raise SpecNotImplemented(
-            f"st_hdr_err = {bench.hdr_err()}, expected 1 after one reserved "
-            "length code (section 4.5 rule 1)")
+    assert bench.hdr_err() == 1, (
+        f"st_hdr_err = {bench.hdr_err()}, expected 1 after one reserved "
+        "length code (section 4.5 rule 1)")
 
 
 @cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
 async def test_frm04_non_header_bytes_are_not_accepted(dut):
     """FRM-04: a non-zero, non-header byte is ignored while waiting for a header.
 
-    Observable consequence only; the counter half is the expect_fail companion.
+    Observable consequence only; the counter half is
+    ``test_frm04_non_header_byte_increments_hdr_err``.
     """
     bench = await setup(dut)
     before = bench.all_rx_levels()
@@ -1216,15 +1213,14 @@ async def test_frm04_non_header_bytes_are_not_accepted(dut):
         "a non-header byte produced a NACK")
 
 
-@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps",
-             expect_error=SpecNotImplemented)
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
 async def test_frm04_non_header_byte_increments_hdr_err(dut):
-    """FRM-04 (gap register 1): st_hdr_err counts a non-header byte.
+    """FRM-04: st_hdr_err counts a non-header byte.
 
     Section 4.5 rule 1: "Any other non-header value ... is a format error and
     increments st_hdr_err". 0x01 is not 0x00, so it is not the idle byte.
 
-    Unimplemented: pem_link_rx.sv:85-86 ties st_hdr_err to 0.
+    Formerly gap register 1, closed by 7581ff5.
     """
     bench = await setup(dut)
 
@@ -1237,36 +1233,26 @@ async def test_frm04_non_header_byte_increments_hdr_err(dut):
         f"st_hdr_err = {bench.hdr_err()} before any bad byte was sent")
 
     await bench.send([0x01])
-    if bench.hdr_err() != 1:
-        raise SpecNotImplemented(
-            f"st_hdr_err = {bench.hdr_err()}, expected 1 after one non-header "
-            "byte (section 4.5 rule 1)")
+    assert bench.hdr_err() == 1, (
+        f"st_hdr_err = {bench.hdr_err()}, expected 1 after one non-header "
+        "byte (section 4.5 rule 1)")
 
 
 @cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps",
-             skip=N >= 4, expect_error=SpecNotImplemented)
+             skip=N >= 4)
 async def test_frm05_header_for_absent_sm_is_skipped(dut):
-    """FRM-05 (gap register 2): a header with ss >= N is skipped by length code.
+    """FRM-05: a header with ss >= N is skipped by length code.
 
     Section 4.5 rule 1: "With ss >= N the whole record is skipped using its
     length code", and the format error increments st_hdr_err. Skipped entirely
     at N = 4, where section 4.5 notes ss >= N "cannot occur" because ss is a
     2-bit field.
 
-    Unimplemented: pem_link_rx.sv:185 never compares ss against N.
-
-    The observed behaviour depends on N, which is why this must raise rather
-    than assert - at N = 3 the RTL accidentally resembles the specification:
-
-    * N = 2: $clog2(2) = 1 bit, so ss = 2 and 3 truncate to FIFO 0 and 1. The
-      record lands in a different, valid SM's FIFO - silent cross-SM corruption.
-    * N = 3: $clog2(3) = 2 bits, so ss = 3 indexes past a 3-entry array. Icarus
-      discards out-of-range writes, so the record *looks* skipped and this test
-      would pass. That is undefined behaviour imitating the fix, not the fix.
-    * N = 1: dest_fifo_q degenerates to a null range [-1:0].
-
-    So a pass here is not evidence the requirement is met; only an
-    implementation of the ss >= N comparison is.
+    Formerly gap register 2, closed by 7581ff5. Before that fix the behaviour
+    depended on N: at N = 2 the truncated index wrote the record into another
+    SM's FIFO, and at N = 3 Icarus discarded the out-of-range write, so the
+    record only *looked* skipped. The st_hdr_err check below is what tells a
+    real skip from that accident, so it must stay.
     """
     bench = await setup(dut)
     before = bench.all_rx_levels()
@@ -1281,15 +1267,13 @@ async def test_frm05_header_for_absent_sm_is_skipped(dut):
     payload = [0x11, 0x22]
     await bench.send(make_record(sm=N, seq=0, payload=payload))
 
-    if bench.all_rx_levels() != before:
-        raise SpecNotImplemented(
-            f"a record for absent SM {N} reached a FIFO: levels went from "
-            f"{before} to {bench.all_rx_levels()}; section 4.5 rule 1 requires "
-            "the whole record to be skipped by its length code")
-    if bench.hdr_err() == 0:
-        raise SpecNotImplemented(
-            f"st_hdr_err = 0 after a header for absent SM {N}; section 4.5 "
-            "rule 1 counts it as a format error")
+    assert bench.all_rx_levels() == before, (
+        f"a record for absent SM {N} reached a FIFO: levels went from "
+        f"{before} to {bench.all_rx_levels()}; section 4.5 rule 1 requires "
+        "the whole record to be skipped by its length code")
+    assert bench.hdr_err() == 1, (
+        f"st_hdr_err = {bench.hdr_err()} after one header for absent SM {N}, "
+        "expected 1; section 4.5 rule 1 counts it as a format error")
 
     assert all(bench.nack_count(sm) == 0 for sm in range(N)), (
         "a record for an absent SM produced a NACK")
@@ -2008,21 +1992,17 @@ async def test_rst10_link_disable_mid_record_returns_parser_to_wait(dut):
 # ---------------------------------------------------------------------------
 
 
-@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps",
-             expect_error=SpecNotImplemented)
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
 async def test_sts01_hdr_err_counts_saturates_and_clears(dut):
-    """STS-01 (gap register 1): st_hdr_err counts and clr_hdr_err clears it.
+    """STS-01: st_hdr_err counts, saturates at 255, and clr_hdr_err clears it.
 
     Section 2.6: st_hdr_err is the "MISO format-error count. Saturates at 255;
     does not wrap." Section 2.5: clr_hdr_err is a "single-cycle pulse; clears
     st_hdr_err."
 
-    Unimplemented: pem_link_rx.sv:85-86 ties st_hdr_err to 0 and clr_hdr_err is
-    never read inside pem_link_rx.
-
-    Saturation at HDR_ERR_COUNT_MAX is not exercised here: reaching 255 needs
-    255 bad bytes, which is a long run to spend on a counter that does not yet
-    exist. It belongs in this test once the counter lands.
+    A counter that wrapped would read 0 after 256 errors, telling the CSR the
+    link is clean at the moment it is worst, so the bench drives it past the
+    limit. Formerly gap register 1, closed by 7581ff5.
     """
     bench = await setup(dut)
 
@@ -2036,13 +2016,22 @@ async def test_sts01_hdr_err_counts_saturates_and_clears(dut):
 
     bad_bytes = 3
     await bench.send([0x01] * bad_bytes)
-    if bench.hdr_err() != bad_bytes:
-        raise SpecNotImplemented(
-            f"st_hdr_err = {bench.hdr_err()}, expected {bad_bytes} after "
-            f"{bad_bytes} non-header bytes (section 2.6)")
+    assert bench.hdr_err() == bad_bytes, (
+        f"st_hdr_err = {bench.hdr_err()}, expected {bad_bytes} after "
+        f"{bad_bytes} non-header bytes (section 2.6)")
 
-    # Only reachable once the counter exists; kept so the clear is covered the
-    # moment it does.
+    # Up to the limit, then four past it: it must stay pinned, not wrap to 0.
+    await bench.send([0x01] * (HDR_ERR_COUNT_MAX - bad_bytes))
+    assert bench.hdr_err() == HDR_ERR_COUNT_MAX, (
+        f"st_hdr_err = {bench.hdr_err()} after {HDR_ERR_COUNT_MAX} non-header "
+        f"bytes, expected {HDR_ERR_COUNT_MAX}")
+    await bench.send([0x01] * 4)
+    assert bench.hdr_err() == HDR_ERR_COUNT_MAX, (
+        f"st_hdr_err = {bench.hdr_err()} after 4 further errors at the limit, "
+        f"expected it pinned at {HDR_ERR_COUNT_MAX}: section 2.6 saturates and "
+        "does not wrap")
+
+    # clr_hdr_err must work from the saturated state (section 2.5).
     await bench.pulse_clr_hdr_err()
     assert bench.hdr_err() == 0, (
         f"st_hdr_err = {bench.hdr_err()} after clr_hdr_err, expected 0")
@@ -2802,7 +2791,8 @@ async def test_seq12_diff_classes_across_the_modulus_wrap(dut):
             await bench.stop_link()
 
 
-@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps",
+             skip=N < 2)
 async def test_buf12_full_fifo_does_not_pause_another_sms_record(dut):
     """BUF-12: a full RX FIFO[0] must not pause a record destined for SM 1.
 
