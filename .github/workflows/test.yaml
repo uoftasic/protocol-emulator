@@ -27,14 +27,15 @@ jobs:
         run: |
           cd test
           make clean
-          make
-          # make will return success even if the tests fail, so check results.xml for failed tests
+          make coverage
           python -m cocotb_tools.check_results results.xml
 
       - name: Test Summary
         uses: test-summary/action@v2.4
         with:
-          paths: "test/results.xml"
+          paths: |
+            test/results.xml
+            test/block-level-tests/*/results.xml
         if: always()
 
       - name: upload waveform and test results
@@ -46,3 +47,6 @@ jobs:
             test/tb.fst
             test/results.xml
             test/output/*
+            test/block-level-tests/*/results.xml
+            test/block-level-tests/*/sim_build/**/coverage/*
+
