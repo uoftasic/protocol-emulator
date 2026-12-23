@@ -2881,9 +2881,12 @@ async def test_buf13_repeated_pause_resume_across_a_long_record(dut):
         # would keep the level low and never provoke a stall, which is the
         # whole subject here.
         target = min(FIFO_DEPTH, length - len(received))
+        # The first fill needs 11 byte times on the wire (the idle byte the
+        # link starts with, header, SEQ, 8 payload) plus the cfg_miso_dly
+        # sample delay and parser latency, so allow one byte more than that.
         await bench.expect_until(
             lambda t=target: bench.rx_level(0) >= t,
-            bench.byte_cycles * (FIFO_DEPTH + 3),
+            bench.byte_cycles * (FIFO_DEPTH + 4),
             f"RX FIFO 0 to reach {target} bytes of the long record")
         if bench.rx_level(0) == FIFO_DEPTH:
             fills += 1
@@ -3062,3 +3065,176 @@ async def test_sts04_nack_count_saturates_at_255(dut):
     assert bench.nack_count(0) == 0, (
         f"st_nack_cnt[0] = {bench.nack_count(0)} after clr_nack from the "
         "saturated value, expected 0")
+
+
+# ---------------------------------------------------------------------------
+# Coverage closure (N = 4): cases the Questa code-coverage run showed unreached
+# ---------------------------------------------------------------------------
+
+
+#: Clk cycles swept after a MISO byte's last bit is driven. The PEm samples it
+#: cfg_miso_dly (at most 3) clk later and the parser acts on the byte a cycle or
+#: two after that; sm_clr follows sm_rst by one cycle. Ten cycles therefore
+#: contain the cycle where sm_clr rises together with the parser's byte strobe,
+#: for every divider and sample delay.
+_RST_EDGE_SWEEP_CYCLES = 10
+
+
+@cocotb.test(timeout_time=timeout_ps(SWEEP_TIMEOUT_CYCLES), timeout_unit="ps",
+             skip=N < 2)
+async def test_rst12_sm_rst_on_every_cycle_near_a_byte_end_keeps_framing(dut):
+    """RST-12: sm_rst starting on any cycle around a byte end keeps MISO framing.
+
+    Section 7: if the parser is in the middle of a record for SM s, "the rest
+    of that record is still counted by its length code but discarded ... The
+    parser then waits for the next header." So whichever cycle the reset
+    begins on, the parser must leave the record exactly at its last byte.
+
+    RST-03 starts the reset on byte boundaries only and puts idle bytes before
+    the next record, so a parser that consumed one byte too many would eat an
+    idle byte and still pass. Here the start is swept cycle by cycle across the
+    end of every byte of the record, and a record for SM 1 follows with no gap:
+    SM 1 receives it only if SM 0's record was left on exactly its last byte.
+    The cycles that matter are the ones where the reset begins in the very
+    cycle the SEQ byte or the last payload byte completes.
+
+    At the header position section 7 allows the record to be accepted against
+    the cleared E[s] = 0, as in RST-03; from the SEQ byte on it must be skipped.
+    """
+    payload = [0xA1, 0xA2]
+    record = make_record(sm=0, seq=0, payload=payload)
+    other = [0x5A, 0x5B]
+    follow = make_record(sm=1, seq=0, payload=other)
+
+    for bytes_done in range(1, len(record) + 1):
+        for delay in range(_RST_EDGE_SWEEP_CYCLES):
+            where = f"reset {delay} clk after byte {bytes_done} of {len(record)}"
+            bench = await setup(dut)
+            bench.queue_bytes(record + follow)
+            target = bench.miso_bytes_sent + bytes_done
+            await bench.expect_until(
+                lambda t=target: bench.miso_bytes_sent >= t,
+                (bytes_done + 2) * bench.byte_cycles,
+                f"{bytes_done} record bytes to be driven ({where})")
+            await bench.cycles(delay)
+            await bench.pulse_sm_rst(0)
+            assert await bench.drain_miso(), f"{where}: MISO did not drain"
+
+            assert bench.rx_level(1) == len(other), (
+                f"{where}: SM 1 level {bench.rx_level(1)}, expected "
+                f"{len(other)}; the parser lost framing on SM 0's record")
+            assert await bench.pop_rx(1, len(other)) == other, (
+                f"{where}: SM 1 payload corrupted")
+
+            level = bench.rx_level(0)
+            if bytes_done == 1:
+                assert level in (0, len(payload)), (
+                    f"{where}: SM 0 level {level}, expected 0 (skipped) or "
+                    f"{len(payload)} (accepted against the cleared E[s] = 0)")
+            else:
+                assert level == 0, (
+                    f"{where}: SM 0 level {level}, expected 0; a reset from the "
+                    "SEQ byte on must discard the record (section 7)")
+            assert all(bench.nack_count(sm) == 0 for sm in range(N)), (
+                f"{where}: the reset produced a NACK")
+            assert bench.hdr_err() == 0, (
+                f"{where}: the reset incremented st_hdr_err")
+
+            if level:
+                await bench.pop_rx(0, level)
+            fresh = [0x21, 0x22]
+            await bench.send(make_record(sm=0, seq=level, payload=fresh))
+            assert await bench.pop_rx(0, len(fresh)) == fresh, (
+                f"{where}: SM 0 did not recover after the reset")
+            await bench.stop_link()
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_rst13_link_disable_during_a_header_byte(dut):
+    """RST-13: clearing link_en while a header byte is in flight abandons the record.
+
+    Section 4.2 step 4: "the byte in flight completes, then the clocks stop ...
+    The MISO parser returns to waiting for a header: a record cut off by the
+    stop is abandoned, and the stream after the restart is parsed from its
+    first byte."
+
+    RST-10 cuts the link in the payload. Here the cut lands in the header, so
+    the stop completes with the parser holding a header and waiting for the
+    SEQ byte. After the restart the first byte must be read as a header: if
+    the parser were still waiting for a SEQ byte it would take the new header
+    as SEQ and drop the record.
+    """
+    bench = await setup(dut)
+    bench.queue_bytes(make_record(sm=0, seq=0, payload=[0x01, 0x02, 0x03]))
+    await bench.expect_until(
+        lambda: bench._byte_in_flight, 2 * bench.byte_cycles,
+        "the header byte to start on MISO")
+    await bench.stop_link()
+    assert bench.rx_level(0) == 0, (
+        f"level {bench.rx_level(0)} after the stop, expected 0 (section 4.2 "
+        "step 4 flushes every FIFO)")
+
+    await bench.start_link()
+    payload = [0x33, 0x44]
+    await bench.send(make_record(sm=0, seq=0, payload=payload))
+    assert bench.rx_level(0) == len(payload), (
+        f"level {bench.rx_level(0)}, expected {len(payload)}: the parser did not "
+        "return to wait-for-header after a stop during the header byte")
+    assert await bench.pop_rx(0, len(payload)) == payload
+    assert bench.hdr_err() == 0, "the restart produced a format error"
+    assert bench.nack_count(0) == 0, "the restart produced a NACK"
+
+
+@cocotb.test(timeout_time=timeout_ps(DEFAULT_TIMEOUT_CYCLES), timeout_unit="ps")
+async def test_seq13_resend_into_a_still_full_fifo_raises_no_second_nack(dut):
+    """SEQ-13: a resend that again finds the FIFO full is dropped without a NACK.
+
+    Section 5 (mode 0): a payload byte of an accepted record that finds RX
+    FIFO[s] full is dropped with the rest of the record, and NACK pending and
+    nack_sent are set. Section 4.7: nack_sent "is cleared each time a payload
+    byte is accepted for that SM. While nack_sent = 1, further out-of-order
+    records are dropped without raising a new NACK."
+
+    So if the MCU resends from E[s] before the SM has pulled anything, the
+    record matches E[s] but its first byte again finds the FIFO full: it is
+    dropped, nothing is written, and no second NACK is raised, because no byte
+    was accepted in between. Section 8 forbids the MCU from doing this (resend
+    within credit after a NACK); this pins down what the PEm does if it does.
+    Once the SM drains the FIFO, the same resend is accepted.
+    """
+    bench = LinkBench(dut, mode=MODE_PREDICTIVE)
+    await bench.reset()
+    await bench.start_link()
+
+    fill = [(0x40 + i) & 0xFF for i in range(FIFO_DEPTH)]
+    await bench.send(make_record(sm=0, seq=0, payload=fill))
+    assert bench.rx_level(0) == FIFO_DEPTH and bench.nack_count(0) == 0, (
+        f"level {bench.rx_level(0)}, nacks {bench.nack_count(0)}: a record that "
+        "exactly fills the FIFO must be accepted without a NACK (section 5)")
+
+    more = [0x91, 0x92]
+    await bench.send(make_record(sm=0, seq=FIFO_DEPTH, payload=more))
+    assert bench.nack_count(0) == 1, (
+        f"nack count {bench.nack_count(0)}, expected 1 after the first overflow")
+    # The record is short, so the NACK may still be on MOSI when send() returns.
+    await bench.expect_until(
+        lambda: bench.find_nack(0) is not None, 4 * bench.byte_cycles,
+        "the NACK to appear on MOSI")
+    assert bench.find_nack(0) == FIFO_DEPTH, (
+        f"NACK carried {bench.find_nack(0)}, expected E[0] = {FIFO_DEPTH}")
+
+    # The MCU resends at E[0] while the FIFO is still full.
+    await bench.send(make_record(sm=0, seq=FIFO_DEPTH, payload=more))
+    assert bench.nack_count(0) == 1, (
+        f"nack count {bench.nack_count(0)}, expected still 1: nothing was "
+        "accepted since the first NACK, so nack_sent must suppress a second one")
+    assert bench.rx_level(0) == FIFO_DEPTH, (
+        f"level {bench.rx_level(0)}, expected {FIFO_DEPTH}: the resend must not "
+        "be written into a full FIFO")
+    assert await bench.pop_rx(0, FIFO_DEPTH) == fill, (
+        "the original FIFO contents were disturbed by the dropped resend")
+
+    await bench.send(make_record(sm=0, seq=FIFO_DEPTH, payload=more))
+    assert await bench.pop_rx(0, len(more)) == more, (
+        "the resend was not accepted once the FIFO had room")
+    assert bench.nack_count(0) == 1, "an accepted resend raised a NACK"

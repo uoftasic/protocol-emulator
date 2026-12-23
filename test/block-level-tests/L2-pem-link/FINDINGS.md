@@ -5,7 +5,7 @@ module owner; every claim cites the section of
 [`docs/pem-link_documentation.md`](../../../docs/pem-link_documentation.md) it
 rests on.
 
-**Status:** 58 tests, 57 pass, 0 fail, 1 skip at N = 4; 58/58 at N = 2 and 3
+**Status:** 61 tests, 60 pass, 0 fail, 1 skip at N = 4; 61/61 at N = 2 and 3
 (see [Test accounting](#test-accounting)). Verified across N = 2/3/4, both modes,
 clk = 12/30/50 MHz, all four SCLK dividers and all three MISO sample delays.
 
@@ -13,6 +13,12 @@ clk = 12/30/50 MHz, all four SCLK dividers and all three MISO sample delays.
 st_hdr_err and skip ss >= N records in pem_link_rx"). The four gap-register tests
 (`FRM-03`, `FRM-04`, `FRM-05`, `STS-01`) now assert the requirement directly, and
 `STS-01` also covers saturation at 255. No gap-register entries remain open.
+
+**Update (code coverage):** the suite now runs under Questa with code coverage.
+Merged with the TX suite at N = 4, every RX miss that remains is either
+unreachable at N = 4 or a simulation-only check; three tests (`RST-12`,
+`RST-13`, `SEQ-13`) were added to close the rest. See
+[Code coverage](#code-coverage-n--4).
 
 The specification is the single source of truth. Tests are derived from it, never
 from the RTL, so a failing test is a bug report against `src/` rather than a test
@@ -183,7 +189,8 @@ reset) and the §6 pause rules including every documented exit path.
   `st_tx_level` (§2.6). This is roughly half the module and needs its own plan.
 - ~~`st_hdr_err` saturation cannot be tested until 1.1 lands.~~ Now covered by
   `STS-01`, alongside `st_nack_cnt` saturation in `STS-04`.
-- **Structural coverage is unmeasured.** See [Tooling](#7-tooling).
+- **The TX path** is covered by its own suite in
+  [`../L2-pem-link-tx`](../L2-pem-link-tx), not by this bench.
 
 **Partially covered.** Mode 1 is exercised by nine tests but the
 mode × divider × sample-delay cross product has not been run to completion;
@@ -193,16 +200,57 @@ a mode-1 timing-dependent prediction bug could still hide there.
 
 | N | Pass | Fail | Skip |
 | --- | --- | --- | --- |
-| 4 (default) | 57 | 0 | 1 |
-| 3 | 58 | 0 | 0 |
-| 2 | 58 | 0 | 0 |
-| 1 | 54 | 0 | 4 |
+| 4 (default) | 60 | 0 | 1 |
+| 3 | 61 | 0 | 0 |
+| 2 | 61 | 0 | 0 |
+| 1 | 56 | 0 | 5 |
 
-The skip at N = 4 is `FRM-05`, where §4.5 states the stimulus cannot exist. At
-N = 1 the four skips are the tests that need a second SM (`SEQ-09`, `BUF-06`,
-`RST-08`, `BUF-12`). Every pass now verifies a requirement: the gap-register
+N = 4 is also clean with `MODE=1`, `MISO_DLY=1` and `3` (both modes) and
+`CLK_HZ=30000000`. The skip at N = 4 is `FRM-05`, where §4.5 states the stimulus
+cannot exist. At N = 1 the five skips are the tests that need a second SM
+(`SEQ-09`, `BUF-06`, `RST-08`, `BUF-12`, `RST-12`).
+
+`BUF-13` used to fail at ÷4 with `MISO_DLY=3`: its wait for the first FIFO fill
+allowed exactly the 11 byte times the bytes need on the wire, with nothing for
+the sample delay. It now allows one byte more. The RTL was not at fault: with
+the longer wait the FIFO fills four times, all 32 bytes arrive in order and no
+NACK is sent. Every pass now verifies a requirement: the gap-register
 tests that used to pass by raising `SpecNotImplemented` assert directly since
 `7581ff5`.
+
+### Code coverage (N = 4)
+
+Only N = 4 is measured: it is the instantiation the chip uses, and the FIFO depth
+is fixed at 8. Questa 2024.1 (`+cover=bcesf`), this suite at five points at ÷4
+(mode 0 with `MISO_DLY` 1/2/3, mode 1 with 2/3), merged with the TX suite's five
+N = 4 points, which include ÷32. `make cov-sweep` also has a mode-0 ÷32 point for
+this suite; it adds no RX coverage and takes about two hours under Questa.
+
+| Statements | Branches | Conditions | Expressions | FSM states | FSM transitions |
+| --- | --- | --- | --- | --- | --- |
+| 469/474 | 370/377 | 91/110 | 121/134 | 12/12 | 19/19 |
+
+The first run of this suite left four RX items that the tests could reach but
+did not. Each now has a test:
+
+| RTL (`pem_link_rx.sv`) | Case | Test |
+| --- | --- | --- |
+| `PARSE`, `clr_cur` on the SEQ byte | `sm_rst` begins in the cycle the SEQ byte completes | `RST-12` |
+| `RECEIVE`, `clr_cur` on the last payload byte | `sm_rst` begins in the cycle the last byte completes; the parser must return to `WAIT`, not `DISCARD` | `RST-12` |
+| `RECEIVE`, FIFO full with `nack_sent` set | a resend at E[s] into a FIFO that is still full: dropped, no second NACK | `SEQ-13` |
+| FSM `PARSE → WAIT` | `link_en` cleared while a header byte is in flight | `RST-13` |
+
+Every item still missed falls in one of these groups:
+
+| Where | Why it is not hit |
+| --- | --- |
+| rx: every `bad_ss_q` term, the `ss >= N` compare and its `err_raise` | `ss` is 2 bits, so `ss >= N` cannot occur at N = 4 (§4.5). `FRM-05` covers it at N < 4 |
+| rx: the mode-1 `$error` guard (`` `ifndef SYNTHESIS ``) | A check that must never fire; hitting it would be a bug |
+| rx FIFOs 0-3: `clr` and `do_wr` in the same cycle | The parser writes a FIFO only while `clr_cur` is 0, and `clr_cur` is that FIFO's `sm_clr`, which a flush also raises. Unreachable by design |
+| tx, SM 1-3: `clr_nack` together with a NACK start, `st_nack_cnt` held at 255, TX FIFO `clr` with a push | Covered on SM 0; SMs 1-3 are the same generate block |
+| tx: payload state with an empty FIFO and no clear; `case` default | Unreachable by design / defensive (TX plan) |
+| clk: `ph` at its end value while stopped, `stop_pend` with `run_req`, `clk1_run` = 0 in mode 0 | Not reachable from the top level; defensive logic in `pem_link_clk` (TX plan) |
+| ctrl: the `state_q == RUN` / `FLUSH` expression rows | Questa does not score these for a recognised FSM variable; all states and transitions are hit |
 
 ### Why the passes are trustworthy
 
@@ -257,13 +305,14 @@ disjoint classes of bug.
 verilator --lint-only -Wall -Wno-DECLFILENAME --top-module pem_link -GN=2 src/L1-PEm-system/L2-PEm-link/pem_link*.sv
 ```
 
-**Coverage: unavailable.** cocotb 2.0.1 requires Verilator ≥ 5.036 and the
-devcontainer ships 5.020 (Debian package `verilator 5.020-1`), so the suite cannot
-run under Verilator at all and `--coverage` is unreachable. Icarus has no coverage
-support. **No coverage percentage should appear in any status report for this
-block.** Mutation testing substitutes for it in part — it measures whether a bug
-would be *caught* rather than whether a line was *executed* — but it is blind to
-unreached code, which is exactly where the TX path sits.
+**Coverage: Questa only.** cocotb 2.0.1 requires Verilator ≥ 5.036 and the
+devcontainer ships 5.020 (Debian package `verilator 5.020-1`), so the suite
+cannot run under Verilator, and Icarus has no coverage support. Code coverage
+therefore comes from Questa (`make SIM=questa CODE_COV=1`, see
+[Running it](#8-running-it)); results are in
+[Code coverage](#code-coverage-n--4). Mutation testing complements it: it
+measures whether a bug would be *caught*, not only whether a line was
+*executed*.
 
 **Assertions: unavailable on both tools.** Icarus 12.0 supports only immediate
 `assert`; concurrent SVA and covergroups are syntax errors. Verilator 5.020
@@ -286,7 +335,15 @@ make MODE=1                                   # pull mode
 make CLK_HZ=30000000                          # ISA base clock
 make SCLK_SEL=3 MISO_DLY=3                    # /32 divider, k = 3
 make clean
+
+# Code coverage (needs vsim/vcover on PATH; about 15 min per point at /4)
+make SIM=questa CODE_COV=1                    # one point, UCDB in cov/
+make cov-sweep cov-report                     # the six N = 4 points, merged into cov/
 ```
+
+Run Questa points one at a time per directory: cocotb's Questa flow maps its
+library in `modelsim.ini` in the current directory, so two runs side by side in
+the same directory overwrite each other's mapping.
 
 `N` is the only real RTL parameter and is passed as `-P`. `MODE`, `SCLK_SEL` and
 `MISO_DLY` are runtime `cfg_*` input ports, passed to Python through the

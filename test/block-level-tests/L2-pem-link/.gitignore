@@ -1,0 +1,7 @@
+sim_build/
+__pycache__/
+*.fst
+cov/
+modelsim.ini
+transcript
+*.xml
