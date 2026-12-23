@@ -50,7 +50,9 @@ module pem_link_fifo #(
     wire do_rd = rd_en & ~empty;
 
     function automatic logic [PTR_W-1:0] ptr_inc(input logic [PTR_W-1:0] p);
-        return (p == PTR_W'(DEPTH - 1)) ? '0 : p + 1'b1;
+        // if/else rather than return with ?: , which the Yosys frontend cannot parse
+        if (p == PTR_W'(DEPTH - 1)) ptr_inc = '0;
+        else                        ptr_inc = p + 1'b1;
     endfunction
 
     always_ff @(posedge clk) begin
