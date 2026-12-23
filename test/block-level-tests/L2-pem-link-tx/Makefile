@@ -11,7 +11,7 @@
 
 SIM ?= icarus
 TOPLEVEL_LANG ?= verilog
-SRC_DIR = $(CURDIR)/../../../src
+SRC_DIR = $(CURDIR)/../../../src/L1-PEm-system/L2-PEm-link
 
 PROJECT_SOURCES = pem_link.sv pem_link_ctrl.sv pem_link_clk.sv pem_link_rx.sv \
                   pem_link_tx.sv pem_link_fifo.sv

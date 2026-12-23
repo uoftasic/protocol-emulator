@@ -254,7 +254,7 @@ sweep to reach. Worth adding as a CI gate; static and dynamic checks find
 disjoint classes of bug.
 
 ```sh
-verilator --lint-only -Wall -Wno-DECLFILENAME --top-module pem_link -GN=2 src/pem_link*.sv
+verilator --lint-only -Wall -Wno-DECLFILENAME --top-module pem_link -GN=2 src/L1-PEm-system/L2-PEm-link/pem_link*.sv
 ```
 
 **Coverage: unavailable.** cocotb 2.0.1 requires Verilator ≥ 5.036 and the

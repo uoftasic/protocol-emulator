@@ -17,7 +17,7 @@
 # defaults
 SIM ?= icarus
 TOPLEVEL_LANG ?= verilog
-SRC_DIR = $(CURDIR)/../../../src
+SRC_DIR = $(CURDIR)/../../../src/L1-PEm-system/L2-PEm-link
 
 # Whole-link source set. pem_link.sv is the top level; the other five are its
 # sub-blocks (ctrl, clk, rx, tx, fifo). There are no `include directives, so
