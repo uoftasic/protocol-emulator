@@ -186,6 +186,18 @@ top-level ports only.
   (expected 0x0F13 for NUM_CORES=4, NUM_PHY=18), writes core 0 WRAP (0x23) with
   0xF456, and reads it back as 0x0456. It also checks that CORE_STATUS has no
   sticky error and that the cores are halted.
+- `test_link_csr` reads the Link CSR reset values over the UART, sets
+  LINK_CTRL[0] and checks that both SCLKs run at clk/4 on `uo_out[2:1]`,
+  clears it and checks that they stop, and checks that a write to the reserved
+  address 0x6D sets CORE_STATUS[2].
+- `test_link_echo_data_path` is a system test of the link data path. It loads
+  a PULL / MOV ISR,OSR / PUSH / JMP echo program into core 0 over the UART,
+  starts the core, and enables the link at clk/8. An MCU model on the SPI
+  pins drives MISO on SCLK_RX falling edges (bit 7 of the first byte before
+  link start) and samples MOSI on SCLK_TX rising edges. One MISO record for
+  SM 0 must come back as an SM 0 TX record with the same payload, with an ACK
+  for the 4 pulled bytes and no NACK. LINK_HDR_ERR, LINK_SM_STATUS[0] and
+  CORE_STATUS are then read back clean while the link is running.
 
 ```sh
 make -C test sim                       # top-level RTL tests only
@@ -197,11 +209,12 @@ Block-level tests for the blocks under this system:
 
 ```sh
 make -C test/block-level-tests/L2-uart-controller
+make -C test/block-level-tests/L2-pem-link-csr N=4
 make -C test/block-level-tests/L2-PEm-engine NUM_CORES=4
 make -C test/block-level-tests/L3-GPIO-mapping-table
 make -C test/block-level-tests/L3-PEm-core-array sim
 make -C test/block-level-tests/L4-PEm-core sim
 ```
 
-No `pem_system` block test exists yet. Its only coverage is the top-level
-smoke test.
+No `pem_system` block test exists yet. Its coverage is the top-level tests
+above.
