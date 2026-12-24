@@ -4,12 +4,15 @@
 The Tiny Tapeout wrapper `tt_um_uoftasic_protocol_emulator`
 ([project.v](../project.v)) instantiates it and maps the Tiny Tapeout pins
 onto its ports. `pem_system` holds the reset synchroniser, the host programmer
-UART, the temporary UART programmer, the L2 engine, and the PEm Link block.
+UART, the temporary UART programmer, the L2 engine, the PEm Link block and
+its CSR bank.
 
-The Link is the real `pem_link` RTL but stays disabled in this revision: its
-CSR bank is not wired, so `cfg_link_en` is tied to 0. The temporary programmer gives the
-host a way to read and write engine CSRs and IMEM over the UART, so those are
-observable at the pins. See "Temporary programmer" below.
+The Link is the real `pem_link` RTL. `pem_link_csr` implements the Link CSRs
+at 0x60-0x6F, so the host enables and configures the link through LINK_CTRL.
+The link is off after reset (LINK_CTRL reset value 0x0020). The temporary
+programmer gives the host a way to read and write engine and Link CSRs and
+IMEM over the UART, so those are observable at the pins. See "Temporary
+programmer" below.
 
 ## Hierarchy
 
@@ -24,7 +27,8 @@ tt_um_uoftasic_protocol_emulator        project.v
     │   │   └── pem_core (x NUM_CORES)  .../L4-PEm-core/pem_core.sv
     │   │       └── clock_divider       .../L4-PEm-core/clock_divider.sv
     │   └── gpio_mapping_table          L2-PEm-engine/L3-GPIO-mapping-table/gpio_mapping_table.sv
-    └── pem_link                        L2-PEm-link/pem_link*.sv
+    ├── pem_link                        L2-PEm-link/pem_link*.sv
+    └── pem_link_csr                    L2-PEm-link/pem_link_csr.sv
 ```
 
 The engine and UART are documented in
@@ -43,9 +47,15 @@ The engine and UART are documented in
 - **Link.** The engine's FIFO endpoints connect to `pem_link` with the
   direction swap the engine requires (the Link RX side takes the engine's
   `i_tx_fifo_*`, the Link TX side drives `o_rx_fifo_*`). The Link SPI pins
-  come from `pem_link`. With `cfg_link_en` tied to 0 both SCLKs and MOSI stay 0.
-- **Soft reset.** `o_soft_reset` from the engine resets the cores and drives
-  the Link's per-SM reset directly.
+  come from `pem_link`. Both SCLKs and MOSI stay 0 until LINK_CTRL[0]
+  (`cfg_link_en`) is written 1.
+- **Link CSRs.** The engine forwards 0x60-0x6F on its Link CSR port to
+  `pem_link_csr`, which holds the `cfg_*` registers, returns readback and
+  write rejects, and drives `pem_link`'s `cfg_*`, `sm_rst` and `clr_*` inputs.
+  It reads `pem_link`'s `st_*` outputs. The register layout is in
+  [L2_PEM_ENGINE.md](L2-PEm-engine/L2_PEM_ENGINE.md), "Link CSR layout".
+- **Soft reset.** `o_soft_reset` from the engine resets the cores. In
+  `pem_link_csr` it also holds every SM's link reset high for 1024 clocks.
 
 ## Parameters
 
@@ -140,8 +150,9 @@ Engine timing that the bridge relies on:
 - `rst` must come from a flop output, as the engine requires.
 - The Link's active-low reset is `rst_n = !rst`.
 - Soft reset is CORE_CTRL[0] in the engine. It pulses `o_soft_reset` for one
-  clock. Holding the Link's per-SM reset for a MISO byte time is not
-  implemented yet.
+  clock. `pem_link_csr` stretches it to 1024 clocks on the Link's per-SM
+  reset, longer than one MISO byte time (256 clocks at the slowest divider).
+  `rst` clears the stretch.
 
 After reset with all inputs at 0 (UART_RX held high), the pins read:
 
@@ -158,10 +169,10 @@ After reset with all inputs at 0 (UART_RX held high), the pins read:
 | Item | Current state |
 | ---- | ------------- |
 | Programmer (`temp_uart_programmer`, TEMPORARY) | Driven by the temporary byte protocol above. Engine CSR and IMEM inputs come from it; no tie-offs remain. It is replaced once the programmer command framing is specified. |
-| Link IP (`pem_link`) | Real RTL in `L2-PEm-link/` (six files). Its configuration inputs are tied off, so the link never starts until the CSR bank exists. |
-| Link CSR bank, 0x60-0x6F | Not implemented. The Link CSR readback and error inputs are tied to 0, so every read returns 0 with no error. |
-| `sm_rst` stretch | Not implemented. `o_soft_reset` is not held for a MISO byte time. |
-| LINK_DIAG sticky bits | Not implemented. `o_tx_fallback_event` and `o_rx_drop_event` are not captured. |
+| Link IP (`pem_link`) | Real RTL in `L2-PEm-link/` (six files), configured through the Link CSRs. |
+| Link CSR bank, 0x60-0x6F | `pem_link_csr`, per the layout in `L2_PEM_ENGINE.md`. |
+| `sm_rst` stretch | In `pem_link_csr`: 1024 clocks after `o_soft_reset`. |
+| LINK_DIAG sticky bits | In `pem_link_csr`: set by `o_tx_fallback_event` / `o_rx_drop_event`, write 1 to clear. |
 
 ## Tests
 

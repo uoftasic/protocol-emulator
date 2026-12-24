@@ -9,8 +9,13 @@ idle-high and the pins are checked after reset.
 test_temp_programmer_csr drives the TEMPORARY UART-to-CSR bridge
 (L2-temp-programmer/temp_uart_programmer.sv) at 115200 baud on ui_in[0] and
 decodes the UART TX on uo_out[0]. It reads CAPABILITIES and writes and reads
-back core 0 WRAP. Both tests use only top-level ports, so they run against the
-gate-level netlist too (GATES=yes).
+back core 0 WRAP.
+
+test_link_csr uses the same bridge on the Link CSRs (0x60-0x6F, pem_link_csr):
+it checks their reset values, enables the link and sees SCLK toggle on the SPI
+pins, stops it again, and checks that a reserved-address write sets the sticky
+error. All tests use only top-level ports, so they run against the gate-level
+netlist too (GATES=yes).
 """
 
 import cocotb
@@ -40,6 +45,17 @@ CSR_CORE_STATUS = 0x02
 # and is writable while the core is halted (its state after reset).
 CSR_CORE0_WRAP = 0x23
 WRAP_MASK = 0x07FF
+
+# Link CSRs (pem_link_csr, layout in L2_PEM_ENGINE.md)
+CSR_LINK_CTRL = 0x60       # [0] link_en; [1] mode; [3:2] sclk_sel; [5:4] miso_dly
+CSR_LINK_TX_CFG = 0x61
+CSR_LINK_SM_CFG0 = 0x64
+CSR_LINK_SM_STATUS0 = 0x68
+CSR_LINK_RESERVED = 0x6D
+LINK_CTRL_RESET = 0x0020
+LINK_TX_CFG_RESET = 0x0104
+LINK_SM_CFG_RESET = 0x2004
+SPI_MASK = 0x0E            # uo_out[3:1]: SCLK_RX, SCLK_TX, MOSI
 
 
 def drive_uart_rx(dut, level):
@@ -131,7 +147,7 @@ async def test_project(dut):
 
     # UART TX (uo_out[0]) idles high
     assert (uo & 0x01) == 1, f"UART_TX should idle high, uo_out=0x{uo:02x}"
-    # SPI_SCLK_RX, SPI_SCLK_TX, SPI_MOSI (uo_out[3:1]) are driven low by the Link stub
+    # SPI_SCLK_RX, SPI_SCLK_TX, SPI_MOSI (uo_out[3:1]) stay low: the link is off after reset
     assert ((uo >> 1) & 0x7) == 0, f"SPI outputs should be 0, uo_out=0x{uo:02x}"
     # PHY6-PHY9 (uo_out[7:4]) are 0 after reset
     assert (uo >> 4) == 0, f"PHY6-9 outputs should be 0, uo_out=0x{uo:02x}"
@@ -180,3 +196,78 @@ async def test_temp_programmer_csr(dut):
     status = await read_csr(dut, received, CSR_CORE_STATUS)
     assert (status & 0x4) == 0, f"CORE_STATUS sticky error set, got 0x{status:04x}"
     assert (status & 0x1) == 1, f"all cores should be halted, CORE_STATUS=0x{status:04x}"
+
+
+async def count_sclk_edges(dut, clocks):
+    """Rising edges of SPI_SCLK_RX (uo_out[1]) and SPI_SCLK_TX (uo_out[2]) over a window."""
+    rx = tx = 0
+    prev = int(dut.uo_out.value)
+    for _ in range(clocks):
+        await RisingEdge(dut.clk)
+        cur = int(dut.uo_out.value)
+        rx += ((cur >> 1) & 1) and not ((prev >> 1) & 1)
+        tx += ((cur >> 2) & 1) and not ((prev >> 2) & 1)
+        prev = cur
+    return rx, tx
+
+
+@cocotb.test()
+async def test_link_csr(dut):
+    dut._log.info("Start")
+
+    clock = Clock(dut.clk, CLK_PERIOD_NS, unit="ns")
+    cocotb.start_soon(clock.start())
+
+    # UART RX (ui_in[0]) idles high; SPI_MISO and every other input is 0
+    dut.ena.value = 1
+    drive_uart_rx(dut, 1)
+    dut.uio_in.value = 0
+
+    dut._log.info("Reset")
+    dut.rst_n.value = 0
+    await ClockCycles(dut.clk, 10)
+    dut.rst_n.value = 1
+    await ClockCycles(dut.clk, 10)
+
+    received = []
+    cocotb.start_soon(uart_tx_monitor(dut, received))
+
+    dut._log.info("Link CSR reset values")
+    ctrl = await read_csr(dut, received, CSR_LINK_CTRL)
+    assert ctrl == LINK_CTRL_RESET, f"LINK_CTRL should be 0x{LINK_CTRL_RESET:04x}, got 0x{ctrl:04x}"
+    tx_cfg = await read_csr(dut, received, CSR_LINK_TX_CFG)
+    assert tx_cfg == LINK_TX_CFG_RESET, f"LINK_TX_CFG should be 0x{LINK_TX_CFG_RESET:04x}, got 0x{tx_cfg:04x}"
+    sm_cfg = await read_csr(dut, received, CSR_LINK_SM_CFG0)
+    assert sm_cfg == LINK_SM_CFG_RESET, f"LINK_SM_CFG[0] should be 0x{LINK_SM_CFG_RESET:04x}, got 0x{sm_cfg:04x}"
+    sm_status = await read_csr(dut, received, CSR_LINK_SM_STATUS0)
+    assert sm_status == 0, f"LINK_SM_STATUS[0] should be 0 (FIFOs empty), got 0x{sm_status:04x}"
+
+    rx, tx = await count_sclk_edges(dut, 200)
+    assert rx == 0 and tx == 0, f"SCLKs must not run while the link is off ({rx}, {tx} edges)"
+
+    dut._log.info("Enable the link: mode 0, /4, miso_dly 2")
+    await write_csr(dut, CSR_LINK_CTRL, LINK_CTRL_RESET | 0x1)
+    ctrl = await read_csr(dut, received, CSR_LINK_CTRL)
+    assert ctrl == LINK_CTRL_RESET | 0x1, f"LINK_CTRL readback 0x{ctrl:04x}"
+
+    # /4 divider: one SCLK period is 4 clk, so 200 clk give about 50 rising edges.
+    # In mode 0 SCLK_TX is an exact copy of SCLK_RX.
+    rx, tx = await count_sclk_edges(dut, 200)
+    assert 45 <= rx <= 55, f"SCLK_RX should run at clk/4, saw {rx} rising edges in 200 clk"
+    assert tx == rx, f"SCLK_TX should follow SCLK_RX in mode 0 ({tx} vs {rx} edges)"
+
+    dut._log.info("Disable the link")
+    await write_csr(dut, CSR_LINK_CTRL, LINK_CTRL_RESET)
+    await ClockCycles(dut.clk, 100)  # the byte in flight finishes, then both SCLKs stop
+    rx, tx = await count_sclk_edges(dut, 200)
+    assert rx == 0 and tx == 0, f"SCLKs must stop after link_en = 0 ({rx}, {tx} edges)"
+    assert (int(dut.uo_out.value) & SPI_MASK) == 0, f"SPI outputs should be 0, uo_out=0x{int(dut.uo_out.value):02x}"
+
+    dut._log.info("Reserved Link CSR write sets the sticky error")
+    status = await read_csr(dut, received, CSR_CORE_STATUS)
+    assert (status & 0x4) == 0, f"sticky error set before the bad write, CORE_STATUS=0x{status:04x}"
+    await write_csr(dut, CSR_LINK_RESERVED, 0xFFFF)
+    status = await read_csr(dut, received, CSR_CORE_STATUS)
+    assert (status & 0x4) != 0, f"write to 0x6D should set the sticky error, CORE_STATUS=0x{status:04x}"
+    reserved = await read_csr(dut, received, CSR_LINK_RESERVED)
+    assert reserved == 0, f"0x6D should read 0, got 0x{reserved:04x}"
