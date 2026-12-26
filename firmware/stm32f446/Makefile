@@ -6,12 +6,13 @@ CC      := "$(TOOLCHAIN)gcc"
 OBJCOPY := "$(TOOLCHAIN)objcopy"
 SIZE    := "$(TOOLCHAIN)size"
 
-SRCS := main.c board.c startup.c ../common/pem_link_proto.c ../common/pem_programs.c
-HDRS := board.h stage6.inc ../common/pem_link_proto.h ../common/pem_programs.h
+SRCS := main.c board.c startup.c ../common/pem_link_proto.c ../common/pem_programs.c ../common/pem_eth.c
+HDRS := board.h stage6.inc stage7.inc ../common/pem_eth.h ../common/pem_link_proto.h ../common/pem_programs.h
 CFLAGS := -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
           -std=gnu11 -O3 -flto -g -Wall -Wextra -ffunction-sections -fdata-sections \
           -DSTM32F446xx -isystem cmsis -I../common
-LDFLAGS := -T stm32f446ze.ld -nostartfiles --specs=nano.specs --specs=nosys.specs \
+# Not nano.specs: its memcpy and memset go byte by byte, too slow for Ethernet frames
+LDFLAGS := -T stm32f446ze.ld -nostartfiles --specs=nosys.specs \
            -Wl,--gc-sections -Wl,-Map=build/firmware.map
 
 build/firmware.bin: build/firmware.elf

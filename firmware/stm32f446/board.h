@@ -9,9 +9,10 @@
 #define CHIP_CLK_HZ     50000000u   /* PEm system clock on the FPGA */
 #define CHIP_BAUD       115200u     /* PEm clock / 434 */
 
-/* DMA rings. Powers of two. One lap at SCLK 12.5 MHz takes 655 us. */
-#define MISO_RING_SIZE  1024u
-#define MOSI_RING_SIZE  1024u
+/* DMA rings. Powers of two. One lap at SCLK 12.5 MHz takes 2.6 ms. MISO
+ * must hold two Ethernet frames. */
+#define MISO_RING_SIZE  4096u
+#define MOSI_RING_SIZE  4096u
 extern volatile uint8_t miso_ring[MISO_RING_SIZE];
 extern volatile uint8_t mosi_ring[MOSI_RING_SIZE];
 

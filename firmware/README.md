@@ -8,7 +8,8 @@ the reference for the MCU behaviour.
 | Path | Content |
 | ---- | ------- |
 | `common/pem_link_proto.[ch]` | Protocol layer in plain C: records, MISO ring, MOSI parser, credit, NACK resend, watchdog |
-| `common/pem_programs.[ch]` | Core programs (UART TX, UART RX, SPI master, I2C master) and their loader |
+| `common/pem_programs.[ch]` | Core programs (UART, SPI master, I2C master, RMII, MDIO) and their loader |
+| `common/pem_eth.[ch]` | Ethernet frames to link bytes and back: FCS, padding, framing; MDIO accesses |
 | `common/test_pem_link_proto.c` | PC unit test against a byte-level model of the PEm side |
 | `cosim/` | The protocol layer against the chip RTL |
 | `stm32f446/` | Bare-metal firmware (CMSIS headers only) with the bring-up tests |
@@ -35,7 +36,8 @@ RTL_DIR=$PWD/fpga/de1soc/build/rtl bash firmware/cosim/run.sh   # the copy Quart
 It covers one and four SMs at /4 and /8, SEQ wrap, injected gaps, slow servicing, and a
 setting that must fail (`miso_dly` 1 with a 22 ns MCU delay). The `board_*` scenarios run the
 protocol programs inside the FPGA wrapper, with models of the ADC and of an I2C device that
-check bus timing. `run.sh board` runs only those. The co-simulation does not cover `board.c`
+check bus timing. The `rmii_*` scenarios run the Ethernet programs against a PHY model.
+`run.sh board` runs only one group. The co-simulation does not cover `board.c`
 and `main.c`: SPI, DMA and pin setup are only tested on the boards.
 
 ## Build, program, run
@@ -47,7 +49,7 @@ cd firmware/stm32f446
 ./get_cmsis.ps1     # once: downloads the CMSIS headers into cmsis/
 gmake               # build/firmware.bin
 ./flash.ps1         # copies the image to the ST-LINK drive, no driver needed
-./run.ps1 a         # stages 2 to 6; also 2, 3, 4, 5, 6, b (throughput), l (60 s soak), r
+./run.ps1 a         # stages 2 to 7; also 2 ... 7, b (throughput), l (60 s soak), e (3 min Ethernet), r
 ```
 
 ## How the link is driven
@@ -64,16 +66,52 @@ gmake               # build/firmware.bin
 
 ## Protocol programs
 
-The cores share 32 instruction words, so not all four programs fit at once (39 words). Two
-sets do:
+The cores share 32 instruction words, so only some programs fit at once:
 
 | Set | Cores | Words | Peers on the boards |
 | --- | ----- | ----- | ------------------- |
 | UART TX, UART RX, SPI master | 0, 1, 2 | 20 | USART2 of the STM32; LTC2308 ADC on the DE1-SoC |
 | UART TX, UART RX, I2C master | 0, 1, 3 | 31 | USART2 of the STM32; ADV7180 and WM8731 on the DE1-SoC |
+| RMII TX, RMII RX, MDIO | 0, 1, 2 | 28 | RMII loopback in the FPGA; no Ethernet PHY yet |
 
 UART runs at 115200 baud, SPI at 3.1 MHz (mode 0, 16-bit frames), I2C at 95 kHz. SDA is open
 drain, SCL is push-pull, so a device that stretches the clock is not supported.
+
+## Ethernet over RMII
+
+**10 Mbit/s full duplex works at line rate; 100 Mbit/s is not possible.** At 10 Mbit/s a di-bit
+lasts 10 REF_CLK cycles, and an instruction takes 2. At 100 Mbit/s every cycle carries a new
+di-bit, and the link to the MCU has only 12.5 Mbit/s.
+
+| Part | Does |
+| ---- | ---- |
+| RMII TX, 18 words | Preamble, SFD, di-bits, TX_EN, 10.4 us frame gap |
+| RMII RX, 8 words | Finds the SFD, samples di-bits, ends at the loss of CRS_DV |
+| MDIO, 2 words | PHY registers, 312 kHz |
+| `pem_eth.c` on the MCU | FCS, padding, frame boundaries, CRS_DV end and dribble bits |
+
+- The link runs in mode 1 at SCLK /4 with ACKs off. RX at full rate needs about 90 % of MOSI, so
+  no other busy program can share the link with it.
+- **The chip clock must be the 50 MHz REF_CLK of the PHY.** With two separate oscillators the
+  samples would drift out of the di-bit within a long frame.
+- Half-duplex operation (collisions) is not implemented: the PHY must be set to full duplex.
+
+What is tested, and what is not:
+
+| Test | Result |
+| ---- | ------ |
+| Simulation, TX: 14 to 1514 bytes, against a PHY model | Bytes, FCS, timing of every di-bit and gaps correct |
+| Simulation, RX: missing preamble, short gaps, CRS_DV toggling, dribble bits, broken frames | Good frames received, broken ones dropped |
+| Simulation, both ways with MDIO polling | No error; TX FIFO at least 4 of 8, RX FIFO at most 7 of 8 |
+| Boards, loopback in the FPGA, 3 minutes (`run.ps1 e`) | 987,359 frames, none lost or wrong, line 98 to 99 % used |
+| Boards, CPU at 90 MHz instead of 180 | Still 99 % with large frames, 87 to 90 % with 60-byte frames |
+| A real PHY, cable and link partner | **Not tested**: needs hardware |
+
+Neither board has a usable PHY: the Ethernet port of the DE1-SoC is RGMII and wired to the HPS,
+and the NUCLEO-F446ZE has no Ethernet. A LAN8720A module fits. By its schematic, the Waveshare
+LAN8720 ETH Board has a 50 MHz oscillator with an output on the header, an MDIO pull-up and PHY
+address 1. It needs 9 signals plus 3.3 V and ground. The wrapper then has to take the chip clock
+from the module, and the other end has to support 10BASE-T full duplex.
 
 ## Results on the boards
 

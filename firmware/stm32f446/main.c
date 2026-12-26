@@ -7,9 +7,10 @@
  *   4  echo data path, as test_link_echo_data_path in test/test.py
  *   5  gap / NACK recovery, then a sweep of SCLK divider x miso_dly with four SMs
  *   6  UART, SPI and I2C programs on the cores, against real devices
+ *   7  Ethernet frames through the RMII programs, looped back in the FPGA; e: 30 s per line
  *   l  60 s soak at /4 with the best miso_dly of the last sweep (3 if there was none)
  *   b  what limits the echo rate: CPU speed and link settings
- *   a  2, 3, 4, 5 and 6
+ *   a  2 to 7
  *   r  reset the chip
  * Every check prints PASS or FAIL, and each command ends with a "DONE" line.
  */
@@ -18,6 +19,7 @@
 #include <string.h>
 
 #include "board.h"
+#include "pem_eth.h"
 #include "pem_link_proto.h"
 #include "pem_programs.h"
 
@@ -480,6 +482,7 @@ static void soak(void)
 }
 
 #include "stage6.inc"
+#include "stage7.inc"
 
 /* What limits the echo rate? The same load with the CPU at full and half speed, and with
  * larger MOSI records and fewer ACKs. */
@@ -521,7 +524,7 @@ int main(void)
     board_init();
     leds(false, true, false);
     chip_reset();
-    print("\nPEm bring-up firmware. Commands: 2 3 4 5 6 b l a r\n");
+    print("\nPEm bring-up firmware. Commands: 2 3 4 5 6 7 b l e a r\n");
 
     for (;;) {
         int c = console_getc();
@@ -537,8 +540,10 @@ int main(void)
         case 'l': soak(); break;
         case 'b': bench(); break;
         case '6': stage6_spi(); stage6_i2c(); break;
+        case '7': stage7(2000); break;
+        case 'e': stage7(30000); break;
         case 'a': stage2(); stage3(); stage4(); stage5();
-            stage6_spi(); stage6_i2c(); break;
+            stage6_spi(); stage6_i2c(); stage7(2000); break;
         case 'r': chip_reset(); print("chip reset\n"); break;
         default: continue;
         }

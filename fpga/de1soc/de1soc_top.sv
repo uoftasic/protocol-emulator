@@ -15,6 +15,7 @@
 //
 // PHY pins go to devices on the board, so protocol programs talk to real peers:
 //   PHY 6-8, 12     ADC: SCLK, DIN, CONVST/CS_N, DOUT
+//   PHY 0-2         also read PHY 6-8 back: RMII TXD0, TXD1, TX_EN into RXD0, RXD1, CRS_DV
 //   PHY 10, 11      I2C bus: SDA, SCL (ADV7180 TV decoder, WM8731 audio codec)
 //   PHY 13, 14      the UART wires to the MCU: TX, RX (shared with the programmer)
 // -----------------------------------------------------------------------------
@@ -72,7 +73,9 @@ module de1soc_top (
 
     // MISO is NOT synchronized: miso_dly counts clocks from the SCLK falling edge to the
     // sample, so extra flops here would shift the window being measured.
-    assign ui_in = {SW[5:0], GPIO_MISO, uart_rx_sync[1]};
+    // PHY 6-8 loop back to PHY 0-2 while SW[2:0] are down, so the RMII programs can run without
+    // an Ethernet PHY. No other program uses PHY 0-2.
+    assign ui_in = {SW[5:3], SW[2:0] | uo_out[6:4], GPIO_MISO, uart_rx_sync[1]};
 
     // PHY 10-17 (uio). PHY 10 and 11 are real tri-state pads on the I2C bus. PHY 12 and 14
     // are inputs here. The rest are not brought out: a driven pin reads back its own output.
