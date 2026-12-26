@@ -1,0 +1,56 @@
+/*
+ * Protocol programs for the PEm cores, and the loader that places them. Plain C99.
+ *
+ * All cores share one 32-word instruction memory. A program is written for address 0 and
+ * relocated when it is loaded, so several programs can be resident at once.
+ * Instruction set: src/.../L4-PEm-core/pem_core.sv.
+ */
+#ifndef PEM_PROGRAMS_H
+#define PEM_PROGRAMS_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#define PEM_IMEM_WORDS 32u
+#define PEM_PROG_MAX_PINS 4u
+
+typedef struct {
+    const char *name;
+    const uint16_t *words;
+    uint8_t  len;
+    uint8_t  wrap_to;       /* after the last word, continue here */
+    uint8_t  shift_ctrl;    /* [3] autopush [2] autopull [1] IN right [0] OUT right */
+    uint16_t clkdiv;        /* UQ12.4 */
+    uint16_t pin_ctrl;      /* [9:8] side-set count, [2:0] side-set base */
+    uint8_t  pin_out, pin_dir;  /* levels before the program starts */
+    uint8_t  num_pins;
+    struct {
+        uint8_t phy, vio;
+    } pins[PEM_PROG_MAX_PINS];
+} pem_program_t;
+
+/* Writes one IMEM word or one CSR through the UART programmer. */
+typedef void (*pem_write_fn)(uint8_t addr, uint16_t value);
+
+/* Load a program at the given IMEM address and configure a core for it. All cores must be
+ * halted. The core does not start: write PEM_CONT_RUN to its SM_CTRL for that.
+ * Returns the address after the program, or 0 if it does not fit. */
+uint8_t pem_program_load(const pem_program_t *p, uint8_t core, uint8_t at,
+                         pem_write_fn write_imem, pem_write_fn write_csr);
+
+/* UART 115200 8N1. Link bytes are the UART bytes. */
+extern const pem_program_t pem_prog_uart_tx;    /* PHY 13 */
+extern const pem_program_t pem_prog_uart_rx;    /* PHY 14 */
+
+/* SPI master, mode 0, MSB first, 3.1 MHz, 16 bits per frame, full duplex: two bytes out, two
+ * bytes back. PHY 6 SCLK, 7 MOSI, 8 CONVST/CS_N, 12 MISO. The select pin is high for 2.6 us
+ * before each frame, which is the conversion time of an LTC2308. */
+extern const pem_program_t pem_prog_spi_adc;
+
+/* I2C master, 95 kHz. PHY 10 SDA (open drain), 11 SCL (push-pull: no clock stretching).
+ * The unit is one byte plus its acknowledge, with an optional START before and STOP after.
+ * Each unit takes two link bytes and returns two: the byte on the bus, and the ACK bit. */
+extern const pem_program_t pem_prog_i2c;
+void pem_i2c_unit(uint8_t out[2], bool start, uint8_t data, bool drive_ack, bool stop);
+
+#endif

@@ -2,12 +2,18 @@
 #include <string.h>
 
 #include "pem_link_proto.h"
+#include "pem_programs.h"
 
 #define RING 256u
 
 static pem_link_t link_;
 static volatile uint8_t ring[RING];
 static uint32_t dma, rx_len[PEM_NUM_SM], rx_err[PEM_NUM_SM];
+static uint8_t rx_data[PEM_NUM_SM][4096];
+
+/* Programmer writes: [24] CSR (else IMEM), [23:16] address, [15:0] value */
+static uint32_t writes[128];
+static uint32_t num_writes;
 
 static uint8_t pattern(uint32_t sm, uint32_t pos)
 {
@@ -23,8 +29,10 @@ static uint32_t dma_index(void *ctx)
 static void on_data(void *ctx, uint8_t sm, const uint8_t *data, uint8_t len)
 {
     (void)ctx;
-    for (uint8_t i = 0; i < len; i++, rx_len[sm]++)
+    for (uint8_t i = 0; i < len; i++, rx_len[sm]++) {
         rx_err[sm] += data[i] != pattern(sm, rx_len[sm]);
+        rx_data[sm][rx_len[sm] % sizeof rx_data[sm]] = data[i];
+    }
 }
 
 void cs_init(void)
@@ -74,3 +82,36 @@ uint32_t cs_bad(void)
         n += link_.sm[i].bad_acks;
     return n;
 }
+
+/* ---- Protocol programs ---- */
+
+static void write_imem(uint8_t addr, uint16_t value)
+{
+    writes[num_writes++] = (uint32_t)addr << 16 | value;
+}
+
+static void write_csr(uint8_t addr, uint16_t value)
+{
+    writes[num_writes++] = 1u << 24 | (uint32_t)addr << 16 | value;
+}
+
+/* prog: 0 UART TX, 1 UART RX, 2 SPI, 3 I2C. Returns the next free address, 0 if full. */
+uint32_t cs_load(int prog, uint8_t core, uint8_t at)
+{
+    static const pem_program_t *const progs[] = {&pem_prog_uart_tx, &pem_prog_uart_rx,
+                                                 &pem_prog_spi_adc, &pem_prog_i2c};
+    return pem_program_load(progs[prog], core, at, write_imem, write_csr);
+}
+
+uint32_t cs_num_writes(void) { return num_writes; }
+uint32_t cs_write(uint32_t i) { return writes[i]; }
+
+uint32_t cs_i2c_unit(int start, uint8_t data, int drive_ack, int stop)
+{
+    uint8_t b[2];
+    pem_i2c_unit(b, start, data, drive_ack, stop);
+    return (uint32_t)b[0] << 8 | b[1];
+}
+
+int cs_send(uint8_t sm, uint8_t byte) { return (int)pem_link_write(&link_, sm, &byte, 1); }
+uint32_t cs_rx_byte_at(uint8_t sm, uint32_t i) { return rx_data[sm][i % sizeof rx_data[sm]]; }
