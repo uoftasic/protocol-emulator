@@ -32,6 +32,19 @@ extern "C" {
 #define PEM_CORE_STATUS_ERROR   0x0004u /* sticky, write 1 to clear */
 #define PEM_CSR_CORE_SM_CTRL(c) (0x20u + 0x10u * (c))
 #define PEM_CONT_RUN            0x0002u
+#define PEM_CORE_RESET          0x0004u
+/* Offsets in a core's CSR bank, from SM_CTRL */
+#define PEM_CORE_WRAP           0x3u
+#define PEM_CORE_SHIFT_CTRL     0x4u
+#define PEM_CORE_SHIFT_THRESH   0x5u
+#define PEM_CORE_CLKDIV         0x6u
+#define PEM_CORE_INIT_PC        0xCu
+#define PEM_CORE_PIN_CTRL       0xDu
+#define PEM_CORE_PIN_OUT        0xEu
+#define PEM_CORE_PIN_DIR        0xFu
+#define PEM_CSR_GMT_STATUS      0x07u   /* [0] busy, [4:1] errors */
+#define PEM_CSR_PHY_MAP(p)      (0x08u + (p))
+#define PEM_PHY_MAP_VALUE(core, vio) ((uint16_t)(0x20u | (core) << 3 | (vio)))
 #define PEM_CSR_CORE0_WRAP      0x23u
 #define PEM_WRAP_MASK           0x07FFu
 
@@ -73,7 +86,8 @@ uint8_t pem_code_for_len(uint32_t n);
 typedef struct {
     volatile uint8_t *buf;
     uint32_t size;          /* power of two */
-    uint32_t guard;         /* records start at least this far ahead of the DMA */
+    uint32_t guard;         /* records start at least this far ahead of the DMA; doubled, up
+                             * to a quarter of the ring, whenever a record was late */
     uint32_t rd;            /* bytes the DMA has taken, as of the last update */
     uint32_t wr;            /* end of the last record */
     uint32_t late;          /* records given up because the DMA caught up */
@@ -153,6 +167,8 @@ void pem_link_inject_gap(pem_link_t *l, uint8_t sm, uint32_t n);
 
 /* Handle one received MOSI byte. */
 void pem_link_rx_byte(pem_link_t *l, uint8_t byte, uint32_t now_ms);
+/* Handle a block of received MOSI bytes. Same result as byte by byte, but faster. */
+void pem_link_rx(pem_link_t *l, const volatile uint8_t *data, uint32_t len, uint32_t now_ms);
 /* Clear consumed ring bytes, run the watchdog and place every record credit allows. */
 void pem_link_service(pem_link_t *l, uint32_t now_ms);
 

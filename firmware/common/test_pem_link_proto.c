@@ -160,6 +160,8 @@ typedef struct {
     size_t got_len[4], got_max;
     int corrupt_ppm;        /* chance that a MISO byte arrives as 0x00 */
     uint32_t race;          /* DMA bytes that pass between two index reads */
+    uint8_t rx[64];         /* MOSI bytes waiting for pem_link_rx() */
+    uint32_t rx_len, block; /* block size, 0 = byte by byte */
 } bench_t;
 
 static uint32_t bench_dma_index(void *ctx)
@@ -210,7 +212,15 @@ static void bench_byte(bench_t *b, uint32_t t)
     uint8_t out = model_mosi(&b->model);
     model_miso(&b->model, in);
     model_cores(&b->model);
-    pem_link_rx_byte(&b->link, out, t / 1000);
+    if (b->block == 0) {
+        pem_link_rx_byte(&b->link, out, t / 1000);
+        return;
+    }
+    b->rx[b->rx_len++] = out;
+    if (b->rx_len == b->block) {
+        pem_link_rx(&b->link, b->rx, b->rx_len, t / 1000);
+        b->rx_len = 0;
+    }
 }
 
 /* Send len bytes on every SM in sms and wait for the echo. */
@@ -399,6 +409,32 @@ static void test_dma_race(void)
     }
 }
 
+/* Block reception gives the same result wherever the blocks split the items. */
+static void test_block_reception(void)
+{
+    for (uint32_t block = 1; block <= 64; block++) {
+        bench_t *b = bench_new(600);
+        b->block = block;
+        run_echo(b, 0xF, 600, 3, 60000);
+        CHECK(b->link.parser.bad_bytes == 0 && b->link.sm[0].nacks == 0, "block %u: bad %u",
+              (unsigned)block, (unsigned)b->link.parser.bad_bytes);
+        bench_free(b);
+    }
+}
+
+/* A slow CPU: the DMA moves several bytes every time a record is written. The first records
+ * are too late, but the link must settle at a distance that works, not retry forever. */
+static void test_slow_cpu_makes_progress(void)
+{
+    bench_t *b = bench_new(1000);
+    b->race = 7;
+    run_echo(b, 0x1, 1000, 1, 60000);
+    b->race = 0;
+    CHECK(b->link.ring.late > 0, "the race did not happen");
+    CHECK(b->model.hdr_err == 0, "%u header errors", (unsigned)b->model.hdr_err);
+    bench_free(b);
+}
+
 int main(void)
 {
     srand(1);
@@ -410,6 +446,8 @@ int main(void)
     test_gap_and_nack();
     test_corruption_recovers_or_is_reported();
     test_dma_race();
+    test_block_reception();
+    test_slow_cpu_makes_progress();
     if (failures) {
         printf("%d check(s) failed\n", failures);
         return 1;

@@ -44,8 +44,12 @@ void pem_miso_ring_update(pem_miso_ring_t *r, uint32_t dma_index)
 {
     uint32_t mask = r->size - 1;
     uint32_t moved = (dma_index - r->rd) & mask;
-    for (uint32_t i = 0; i < moved; i++)
-        r->buf[(r->rd + i) & mask] = PEM_IDLE;
+    uint32_t at = r->rd & mask;
+    uint32_t first = moved < r->size - at ? moved : r->size - at;
+    /* The DMA has passed these bytes, so plain memset is safe; the barrier orders it */
+    memset((uint8_t *)r->buf + at, PEM_IDLE, first);
+    memset((uint8_t *)r->buf, PEM_IDLE, moved - first);
+    PEM_BARRIER();
     r->rd += moved;
 }
 
@@ -83,6 +87,12 @@ bool pem_mosi_parser_feed(pem_mosi_parser_t *p, uint8_t byte)
 }
 
 /* ---- Link ---- */
+
+static void ring_refresh(pem_link_t *l)
+{
+    if (l->dma_index)
+        pem_miso_ring_update(&l->ring, l->dma_index(l->dma_ctx));
+}
 
 void pem_link_init(pem_link_t *l, volatile uint8_t *miso_buf, uint32_t miso_size, uint32_t guard,
                    uint32_t watchdog_ms)
@@ -154,10 +164,8 @@ static void handle_nack(pem_sm_tx_t *s, uint8_t e, uint32_t now_ms)
     s->progress_ms = now_ms;
 }
 
-void pem_link_rx_byte(pem_link_t *l, uint8_t byte, uint32_t now_ms)
+static void handle_item(pem_link_t *l, uint32_t now_ms)
 {
-    if (!pem_mosi_parser_feed(&l->parser, byte))
-        return;
     const pem_item_t *item = &l->parser.item;
     switch (item->kind) {
     case PEM_ITEM_ACK:
@@ -173,10 +181,33 @@ void pem_link_rx_byte(pem_link_t *l, uint8_t byte, uint32_t now_ms)
     }
 }
 
-static void ring_refresh(pem_link_t *l)
+void pem_link_rx_byte(pem_link_t *l, uint8_t byte, uint32_t now_ms)
 {
-    if (l->dma_index)
-        pem_miso_ring_update(&l->ring, l->dma_index(l->dma_ctx));
+    if (pem_mosi_parser_feed(&l->parser, byte))
+        handle_item(l, now_ms);
+}
+
+void pem_link_rx(pem_link_t *l, const volatile uint8_t *data, uint32_t len, uint32_t now_ms)
+{
+    pem_mosi_parser_t *p = &l->parser;
+    while (len > 0) {
+        if (p->need == 0) {
+            if (*data != PEM_IDLE)
+                pem_mosi_parser_feed(p, *data);     /* first byte of an item: never completes it */
+            data++;
+            len--;
+            continue;
+        }
+        uint32_t n = p->need < len ? p->need : len;
+        uint8_t *to = p->item.data + p->item.len - p->need;
+        for (uint32_t i = 0; i < n; i++)
+            to[i] = data[i];
+        data += n;
+        len -= n;
+        p->need = (uint8_t)(p->need - n);
+        if (p->need == 0)
+            handle_item(l, now_ms);
+    }
 }
 
 bool pem_link_put_record(pem_link_t *l, uint8_t sm, uint8_t code, uint8_t seq,
@@ -207,6 +238,9 @@ bool pem_link_put_record(pem_link_t *l, uint8_t sm, uint8_t code, uint8_t seq,
         for (uint32_t i = 1; i < 2 + len; i++)
             r->buf[(start + i) & mask] = PEM_IDLE;
         r->late++;
+        /* This CPU needs more lead. Without it every retry could be late too. */
+        if (r->guard < r->size / 4)
+            r->guard *= 2;
         return false;
     }
     r->buf[start & mask] = PEM_HDR(sm, code);
