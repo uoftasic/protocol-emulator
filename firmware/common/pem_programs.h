@@ -21,7 +21,7 @@ typedef struct {
     uint8_t  wrap_to;       /* after the last word, continue here */
     uint8_t  shift_ctrl;    /* [3] autopush [2] autopull [1] IN right [0] OUT right */
     uint16_t clkdiv;        /* UQ12.4 */
-    uint16_t pin_ctrl;      /* [9:8] side-set count, [2:0] side-set base */
+    uint16_t pin_ctrl;      /* [9:8] side-set count, [6:4] JMP pin, [2:0] side-set base */
     uint8_t  pin_out, pin_dir;  /* levels before the program starts */
     uint8_t  num_pins;
     struct {
@@ -52,5 +52,11 @@ extern const pem_program_t pem_prog_spi_adc;
  * Each unit takes two link bytes and returns two: the byte on the bus, and the ACK bit. */
 extern const pem_program_t pem_prog_i2c;
 void pem_i2c_unit(uint8_t out[2], bool start, uint8_t data, bool drive_ack, bool stop);
+
+/* RMII Ethernet at 10 Mbit/s, full duplex, and the management bus of the PHY: 28 words. The
+ * chip clock must be the 50 MHz REF_CLK of the PHY. Link bytes are made and read by pem_eth.c. */
+extern const pem_program_t pem_prog_rmii_tx;    /* PHY 6 TXD0, 7 TXD1, 8 TX_EN */
+extern const pem_program_t pem_prog_rmii_rx;    /* PHY 0 RXD0, 1 RXD1, 2 CRS_DV */
+extern const pem_program_t pem_prog_mdio;       /* PHY 9 MDC, 10 MDIO (needs a pull-up) */
 
 #endif

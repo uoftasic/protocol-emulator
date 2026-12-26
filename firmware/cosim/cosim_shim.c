@@ -3,6 +3,7 @@
 
 #include "pem_link_proto.h"
 #include "pem_programs.h"
+#include "pem_eth.h"
 
 #define RING 256u
 
@@ -95,11 +96,13 @@ static void write_csr(uint8_t addr, uint16_t value)
     writes[num_writes++] = 1u << 24 | (uint32_t)addr << 16 | value;
 }
 
-/* prog: 0 UART TX, 1 UART RX, 2 SPI, 3 I2C. Returns the next free address, 0 if full. */
+/* prog: 0 UART TX, 1 UART RX, 2 SPI, 3 I2C, 4 RMII TX, 5 RMII RX, 6 MDIO. Returns the next free address, 0 if full. */
 uint32_t cs_load(int prog, uint8_t core, uint8_t at)
 {
     static const pem_program_t *const progs[] = {&pem_prog_uart_tx, &pem_prog_uart_rx,
-                                                 &pem_prog_spi_adc, &pem_prog_i2c};
+                                                 &pem_prog_spi_adc, &pem_prog_i2c,
+                                                 &pem_prog_rmii_tx, &pem_prog_rmii_rx,
+                                                 &pem_prog_mdio};
     return pem_program_load(progs[prog], core, at, write_imem, write_csr);
 }
 
@@ -115,3 +118,20 @@ uint32_t cs_i2c_unit(int start, uint8_t data, int drive_ack, int stop)
 
 int cs_send(uint8_t sm, uint8_t byte) { return (int)pem_link_write(&link_, sm, &byte, 1); }
 uint32_t cs_rx_byte_at(uint8_t sm, uint32_t i) { return rx_data[sm][i % sizeof rx_data[sm]]; }
+
+/* ---- Ethernet ---- */
+
+static pem_eth_rx_t eth;
+
+void cs_eth_init(uint8_t sm) { num_writes = 0; pem_eth_rx_init(&eth, sm); }
+int cs_eth_rx(uint8_t b) { return (int)pem_eth_rx_byte(&eth, b); }
+int cs_eth_rx_block(const uint8_t *data, uint32_t len, uint32_t *used)
+{
+    return (int)pem_eth_rx(&eth, data, len, used);
+}
+uint32_t cs_eth_len(void) { return eth.len; }
+const uint8_t *cs_eth_frame(void) { return eth.frame; }
+uint32_t cs_eth_bad_bytes(void) { return eth.parser.bad_bytes; }
+/* Item of another SM: SM number << 8 | length */
+uint32_t cs_eth_item(void) { return (uint32_t)eth.parser.item.sm << 8 | eth.parser.item.len; }
+const uint8_t *cs_eth_item_data(void) { return eth.parser.item.data; }

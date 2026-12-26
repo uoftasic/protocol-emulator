@@ -11,10 +11,12 @@
 #define OUT(dst, n, d)      OP(3, d, (dst) << 5 | ((n) & 7))
 #define PUSH(d)             OP(4, d, 0x20)
 #define PULL(d)             OP(4, d, 0xA0)
+#define MOV(dst, src, d)    OP(5, d, (dst) << 5 | (src))
 #define SET(dst, v, d)      OP(7, d, (dst) << 5 | (v))
 
-enum { ALWAYS = 0, X_ZERO = 1, X_DEC = 2, Y_ZERO = 3 };             /* JMP conditions */
+enum { ALWAYS = 0, X_ZERO = 1, X_DEC = 2, Y_ZERO = 3, Y_DEC = 4, PIN = 6 };             /* JMP conditions */
 enum { PINS = 0, X = 1, Y = 2, NUL = 3, PINDIRS = 4, IN_BASE = 5 }; /* operands */
+#define ISR 5                                                       /* MOV destination */
 #define SIDE1(level, delay) ((level) << 4 | (delay))                /* one side-set pin */
 
 /* ---- UART: 8 cycles of 16 divided clocks per bit, so 434 / 16 = 27.125 clocks ---- */
@@ -110,6 +112,73 @@ void pem_i2c_unit(uint8_t out[2], bool start, uint8_t data, bool drive_ack, bool
     out[0] = (uint8_t)(v >> 8);
     out[1] = (uint8_t)v;
 }
+
+/* ---- RMII at 10 Mbit/s ----
+ * A di-bit lasts 10 clocks, which is 5 cycles of 2 clocks, and the clock is REF_CLK itself.
+ * Every path between two OUT or two IN instructions takes exactly 5 cycles.
+ *
+ * TX: VIO0 TXD0, VIO1 TXD1, VIO2 TX_EN. The first two bytes of a frame are its byte count
+ * minus 1: X is the low byte, Y the high byte. */
+static const uint16_t rmii_tx_words[] = {
+    OUT(X, 8, 0),               /* 0: wait for a frame */
+    SET(Y, 6, 0),
+    SET(PINS, 5, 20),           /* 2: TX_EN, preamble 01: 7 * 22 + 1 cycles = 31 di-bits */
+    JMP(Y_DEC, 2, 0),
+    OUT(Y, 8, 0),
+    SET(PINS, 7, 4),            /*    11 ends the start frame delimiter */
+    OUT(PINS, 2, 3),            /* 6: first di-bit of a byte */
+    JMP(X_DEC, 15, 0),
+    OUT(PINS, 2, 3),            /*    X was 0 and is 255 now: second di-bit */
+    JMP(Y_DEC, 16, 0),
+    OUT(PINS, 2, 4),            /*    last byte */
+    OUT(PINS, 2, 4),
+    SET(PINS, 0, 0),            /*    TX_EN low */
+    JMP(X_DEC, 13, 0),          /* 13: 256 cycles, longer than the 9.6 us gap */
+    JMP(ALWAYS, 0, 0),
+    OUT(PINS, 2, 4),            /* 15: second */
+    OUT(PINS, 2, 4),            /* 16: third */
+    OUT(PINS, 2, 4),            /*    fourth, then to 6 */
+};
+
+const pem_program_t pem_prog_rmii_tx = {
+    .name = "RMII TX", .words = rmii_tx_words, .len = 18, .wrap_to = 6, .shift_ctrl = 0x5,
+    .clkdiv = 0x0010, .pin_out = 0, .pin_dir = 0x7,
+    .num_pins = 3, .pins = {{6, 0}, {7, 1}, {8, 2}},
+};
+
+/* RX: VIO0 RXD0, VIO1 RXD1, VIO2 CRS_DV. RXD1 is first high in the last di-bit of the start
+ * frame delimiter, with or without a preamble. Samples are 4 clocks into a di-bit. CRS_DV may
+ * toggle at the end of a frame, but is low in the second di-bit of a nibble only after it. */
+static const uint16_t rmii_rx_words[] = {
+    WAIT_PIN(1, 1, 6),          /* 0: 14 clocks to the first sample */
+    IN(PINS, 2, 4),             /* 1: */
+    IN(PINS, 2, 0),
+    JMP(PIN, 6, 3),
+    MOV(ISR, NUL, 0),           /*    end of frame: drop the half byte */
+    JMP(ALWAYS, 0, 0),
+    IN(PINS, 2, 4),             /* 6: */
+    IN(PINS, 2, 4),             /*    then to 1 */
+};
+
+const pem_program_t pem_prog_rmii_rx = {
+    .name = "RMII RX", .words = rmii_rx_words, .len = 8, .wrap_to = 1, .shift_ctrl = 0xA,
+    .clkdiv = 0x0010, .pin_ctrl = 0x0020,
+    .num_pins = 3, .pins = {{0, 0}, {1, 1}, {2, 2}},
+};
+
+/* MDIO: VIO0 MDIO, open drain like SDA above, with inverted link data; VIO1 MDC (side-set).
+ * MDIO changes on the falling edge of MDC and is sampled just before the rising one. 312 kHz,
+ * because at 2.5 MHz the replies would take link time that RMII RX needs. */
+static const uint16_t mdio_words[] = {
+    OUT(PINDIRS, 1, SIDE1(0, 4)),
+    IN(PINS, 1, SIDE1(1, 4)),
+};
+
+const pem_program_t pem_prog_mdio = {
+    .name = "MDIO", .words = mdio_words, .len = 2, .shift_ctrl = 0xC,
+    .clkdiv = 0x0080, .pin_ctrl = 0x0101, .pin_out = 0, .pin_dir = 0x2,
+    .num_pins = 2, .pins = {{10, 0}, {9, 1}},
+};
 
 /* ---- Loader ---- */
 

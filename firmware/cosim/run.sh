@@ -11,10 +11,10 @@ trap 'rm -rf "$work"' EXIT
 
 gcc -std=gnu99 -Wall -Wextra -O2 -shared -fPIC -I"$here/../common" \
     -o "$work/libpem.so" "$here/cosim_shim.c" "$here/../common/pem_link_proto.c" \
-    "$here/../common/pem_programs.c" || exit 1
+    "$here/../common/pem_programs.c" "$here/../common/pem_eth.c" || exit 1
 sources=$(sed -n '/source_files:/,/^# The pinout/s/^ *- *"\([^"]*\)".*/\1/p' "$root/info.yaml" | tr -d '\r' | sed "s|^|$rtl/|")
 
-scenario() {    # name, bench (cosim or board), Verilog parameter, then VAR=value settings
+scenario() {    # name, bench (cosim, board or rmii), Verilog parameter, then VAR=value settings
     local name=$1 bench=$2 param=$3
     shift 3
     local wrapper=
@@ -30,7 +30,7 @@ scenario() {    # name, bench (cosim or board), Verilog parameter, then VAR=valu
         >> "$work/$name.log" 2>&1
     local result=FAIL
     grep -q 'TESTS=1 PASS=1 FAIL=0' "$work/$name.log" && result=PASS
-    echo "$result $name: $(grep -oE '(SCLK /|BOARD ).*' "$work/$name.log" | tail -1)"
+    echo "$result $name: $(grep -oE '(SCLK /|BOARD |RMII ).*' "$work/$name.log" | tail -1)"
     [ $result = PASS ] || { grep -E 'Error|error|assert' "$work/$name.log" | tail -8; return 1; }
 }
 
@@ -58,6 +58,10 @@ run dly1_too_late cosim MISO_DELAY_NS=22 SCLK_SEL=0 MISO_DLY=1 SMS=1  BYTES=200 
 run board_spi_ltc2308 board ADC_AD7928=0 COMBO=spi AD7928=0
 run board_spi_ad7928  board ADC_AD7928=1 COMBO=spi AD7928=1
 run board_i2c         board ADC_AD7928=0 COMBO=i2c
+# 10 Mbit/s Ethernet: MDIO, RMII TX and RMII RX programs against a PHY model
+run rmii_tx     rmii MISO_DELAY_NS=22 SCENARIO=tx
+run rmii_rx     rmii MISO_DELAY_NS=22 SCENARIO=rx
+run rmii_duplex rmii MISO_DELAY_NS=22 SCENARIO=duplex
 
 [ ${#pids[@]} -gt 0 ] || { echo "no scenario matches: $*"; exit 1; }
 failed=0
