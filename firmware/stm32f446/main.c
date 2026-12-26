@@ -6,8 +6,10 @@
  *   3  link clock frequency and stop level
  *   4  echo data path, as test_link_echo_data_path in test/test.py
  *   5  gap / NACK recovery, then a sweep of SCLK divider x miso_dly with four SMs
+ *   6  UART, SPI and I2C programs on the cores, against real devices
  *   l  60 s soak at /4 with the best miso_dly of the last sweep (3 if there was none)
- *   a  2, 3, 4 and 5
+ *   b  what limits the echo rate: CPU speed and link settings
+ *   a  2, 3, 4, 5 and 6
  *   r  reset the chip
  * Every check prints PASS or FAIL, and each command ends with a "DONE" line.
  */
@@ -17,6 +19,7 @@
 
 #include "board.h"
 #include "pem_link_proto.h"
+#include "pem_programs.h"
 
 #define RING_GUARD      8u
 #define WATCHDOG_MS     5u
@@ -27,7 +30,12 @@ static bool link_running;
 static uint32_t mosi_rd;        /* next mosi_ring index to parse */
 static uint32_t last_poll, max_poll_gap;    /* cycles; a gap over one lap loses data */
 static int checks_failed;
+static void (*background)(void);    /* extra work for link_poll(), must not wait */
 static uint8_t best_dly = 3;
+static uint16_t tx_cfg = PEM_LINK_TX_CFG_RESET, sm_cfg = PEM_LINK_SM_CFG_RESET;  /* used by stress() */
+static struct {
+    uint32_t polls, mosi_bytes, mosi_used, elapsed_ms, total;
+} stats;                        /* one stress() run */
 
 /* ---- Console ---- */
 
@@ -41,11 +49,16 @@ static void print(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
+    /* Keep polling while the console is busy: a character takes as long as one from the chip */
     for (const char *p = line; *p; p++) {
-        if (*p == '\n')
+        if (*p == '\n') {
+            while (!console_ready())
+                link_poll();
             console_putc('\r');
+        }
+        while (!console_ready())
+            link_poll();
         console_putc(*p);
-        link_poll();
     }
 }
 
@@ -132,14 +145,17 @@ static void link_poll(void)
         max_poll_gap = now - last_poll;
     last_poll = now;
 
+    stats.polls++;
     uint32_t ms = millis();
     uint32_t wr = mosi_dma_index();
     while (mosi_rd != wr) {
-        uint8_t b = mosi_ring[mosi_rd];
-        mosi_rd = (mosi_rd + 1) % MOSI_RING_SIZE;
-        if (b != PEM_IDLE || link.parser.need != 0)
-            pem_link_rx_byte(&link, b, ms);
+        uint32_t n = (wr > mosi_rd ? wr : MOSI_RING_SIZE) - mosi_rd;
+        pem_link_rx(&link, &mosi_ring[mosi_rd], n, ms);
+        mosi_rd = (mosi_rd + n) % MOSI_RING_SIZE;
+        stats.mosi_bytes += n;
     }
+    if (background)
+        background();
     pem_link_service(&link, ms);
     busy = false;
 }
@@ -350,6 +366,7 @@ static void stress_data(void *ctx, uint8_t sm, const uint8_t *data, uint8_t len)
         if (data[i] != pattern(sm, pos))
             rx.errors[sm]++;
     rx.len[sm] = pos;
+    stats.mosi_used += len + 1u;    /* ACKs and NACKs are added at the end of the run */
 }
 
 /* Echo on the SMs in sms for ms milliseconds, then drain. gap > 0 drops that many stream
@@ -362,7 +379,11 @@ static bool stress(uint8_t sclk_sel, uint8_t dly, uint32_t sms, uint32_t ms, uin
         if (sms >> s & 1)
             write_csr((uint8_t)PEM_CSR_CORE_SM_CTRL(s), PEM_CONT_RUN);
     memset(&rx, 0, sizeof rx);
+    write_csr(PEM_CSR_LINK_TX_CFG, tx_cfg);
+    for (uint8_t s = 0; s < PEM_NUM_SM; s++)
+        write_csr((uint8_t)PEM_CSR_LINK_SM_CFG(s), sm_cfg);
     link_start(sclk_sel, dly);
+    memset(&stats, 0, sizeof stats);
     link.on_data = stress_data;
 
     uint32_t gaps = 0, next_gap = 100;
@@ -392,12 +413,14 @@ static bool stress(uint8_t sclk_sel, uint8_t dly, uint32_t sms, uint32_t ms, uin
         link_poll();
     }
     elapsed = millis() - start;
+    uint32_t polls = stats.polls, mosi_bytes = stats.mosi_bytes, mosi_used = stats.mosi_used;
 
     uint32_t total = 0, errors = 0, nacks = 0, wd = 0;
     for (uint8_t s = 0; s < PEM_NUM_SM; s++) {
         total += rx.len[s];
         errors += rx.errors[s];
         nacks += link.sm[s].nacks;
+        mosi_used += 2u * (link.sm[s].acks + link.sm[s].nacks);
         wd += link.sm[s].watchdogs;
     }
     uint32_t lap = (MOSI_RING_SIZE * 8u) * (4u << sclk_sel) / 10u * 36u;    /* cycles per lap */
@@ -418,15 +441,22 @@ static bool stress(uint8_t sclk_sel, uint8_t dly, uint32_t sms, uint32_t ms, uin
           (unsigned long)link.parser.bad_bytes, desync ? " DESYNC" : "", drained ? "" : " NOT-DRAINED",
           overrun ? " POLL-OVERRUN" : "");
     link_stop(sclk_sel, dly);
+    stats.polls = polls;
+    stats.mosi_bytes = mosi_bytes;
+    stats.mosi_used = mosi_used;
+    stats.elapsed_ms = elapsed;
+    stats.total = total;
     return ok;
 }
 
 static void stage5(void)
 {
-    print("== Stage 5a: one SM, SEQ wrap, then injected gaps (/16, miso_dly 3)\n");
+    print("== Stage 5a: one SM, SEQ wrap, then injected gaps at /16 and /4\n");
     if (!stress(2, 3, 0x1, 1000, 0))
         checks_failed++;
     if (!stress(2, 3, 0x1, 1000, 3))
+        checks_failed++;
+    if (!stress(0, 3, 0xF, 1000, 3))    /* gaps on SM 0, with the other SMs busy */
         checks_failed++;
 
     /* The sweep maps the working range: a FAIL here is a result, not a failed check */
@@ -449,12 +479,49 @@ static void soak(void)
         checks_failed++;
 }
 
+#include "stage6.inc"
+
+/* What limits the echo rate? The same load with the CPU at full and half speed, and with
+ * larger MOSI records and fewer ACKs. */
+static void bench(void)
+{
+    static const struct {
+        const char *name;
+        uint16_t tx, sm;
+        bool half;
+    } cases[] = {
+        {"defaults", 0x0104, 0x2004, false},
+        {"defaults, CPU at half speed", 0x0104, 0x2004, true},
+        {"tx_batch 8", 0x0108, 0x2004, false},
+        {"tx_batch 8, ack_every 8", 0x0108, 0x2008, false},
+    };
+    print("== Throughput: four SMs, miso_dly 3, 1 s each\n");
+    for (int sel = 2; sel >= 0; sel--)
+        for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            tx_cfg = cases[i].tx;
+            sm_cfg = cases[i].sm;
+            board_cpu_half(cases[i].half);
+            bool ok = stress((uint8_t)sel, 3, 0xF, 1000, 0);
+            board_cpu_half(false);
+            if (!ok)
+                checks_failed++;
+            uint32_t used = (uint32_t)(100ull * stats.mosi_used / (stats.mosi_bytes ? stats.mosi_bytes : 1));
+            uint32_t loop_ns = (uint32_t)(1000000ull * stats.elapsed_ms / (stats.polls ? stats.polls : 1));
+            uint32_t byte_ns = 160u * (4u << sel);
+            print("       %s: MOSI %lu%% used, MCU loop %lu.%lu us = %lu byte times\n", cases[i].name,
+                  (unsigned long)used, (unsigned long)(loop_ns / 1000), (unsigned long)(loop_ns / 100 % 10),
+                  (unsigned long)(loop_ns / byte_ns));
+        }
+    tx_cfg = PEM_LINK_TX_CFG_RESET;
+    sm_cfg = PEM_LINK_SM_CFG_RESET;
+}
+
 int main(void)
 {
     board_init();
     leds(false, true, false);
     chip_reset();
-    print("\nPEm bring-up firmware. Commands: 2 3 4 5 l a r\n");
+    print("\nPEm bring-up firmware. Commands: 2 3 4 5 6 b l a r\n");
 
     for (;;) {
         int c = console_getc();
@@ -468,7 +535,10 @@ int main(void)
         case '4': stage4(); break;
         case '5': stage5(); break;
         case 'l': soak(); break;
-        case 'a': stage2(); stage3(); stage4(); stage5(); break;
+        case 'b': bench(); break;
+        case '6': stage6_spi(); stage6_i2c(); break;
+        case 'a': stage2(); stage3(); stage4(); stage5();
+            stage6_spi(); stage6_i2c(); break;
         case 'r': chip_reset(); print("chip reset\n"); break;
         default: continue;
         }

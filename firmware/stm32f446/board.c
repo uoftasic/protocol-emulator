@@ -125,6 +125,14 @@ void board_init(void)
     pin_setup(GPIOC, 12, 2, 6, 3, false, false);
 }
 
+void board_cpu_half(bool half)
+{
+    uint32_t div = half ? RCC_CFGR_HPRE_DIV2 | RCC_CFGR_PPRE1_DIV2 | RCC_CFGR_PPRE2_DIV1
+                        : RCC_CFGR_HPRE_DIV1 | RCC_CFGR_PPRE1_DIV4 | RCC_CFGR_PPRE2_DIV2;
+    RCC->CFGR = (RCC->CFGR & ~(RCC_CFGR_HPRE | RCC_CFGR_PPRE1 | RCC_CFGR_PPRE2)) | div;
+    SysTick_Config(SYSCLK_HZ / (half ? 2000u : 1000u));
+}
+
 void leds(bool green, bool blue, bool red)
 {
     GPIOB->BSRR = (green ? 1u << 0 : 1u << 16) | (blue ? 1u << 7 : 1u << 23) |
@@ -132,6 +140,8 @@ void leds(bool green, bool blue, bool red)
 }
 
 /* ---- UARTs ---- */
+
+bool console_ready(void) { return (USART3->SR & USART_SR_TXE) != 0; }
 
 void console_putc(char c)
 {

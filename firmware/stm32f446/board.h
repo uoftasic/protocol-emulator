@@ -19,10 +19,14 @@ void board_init(void);
 uint32_t millis(void);
 uint32_t cycles(void);              /* CPU cycle counter, 180 MHz */
 void delay_us(uint32_t us);
+/* Run the core at 90 MHz instead of 180. Peripheral clocks and millis() stay the same;
+ * cycles() and delay_us() then run at half speed. */
+void board_cpu_half(bool half);
 void leds(bool green, bool blue, bool red);
 
 /* Debug console: USART3 on the ST-LINK virtual COM port, 115200 8N1 */
 void console_putc(char c);
+bool console_ready(void);           /* console_putc() will not wait */
 int console_getc(void);             /* -1 if nothing was received */
 
 /* UART to the chip: USART2, PD5 (TX) and PD6 (RX) */
