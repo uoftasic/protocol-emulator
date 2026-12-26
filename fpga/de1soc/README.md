@@ -1,0 +1,50 @@
+# DE1-SoC prototype
+
+`de1soc_top` wraps the Tiny Tapeout top level (`src/project.v`) for the Terasic
+DE1-SoC (Cyclone V SoC 5CSEMA5F31C6). The design clock is `CLOCK_50`, 50 MHz, with no
+PLL, so the UART stays at 115200 baud. An STM32 NUCLEO-F446ZE plays the MCU.
+
+| File | Purpose |
+| ---- | ------- |
+| `de1soc_top.sv` | Wrapper: pins, reset, UART RX synchronizer, LEDs |
+| `de1soc_top.sdc` | 50 MHz clock, SPI pin budgets, false paths |
+| `create_project.tcl` | Creates the Quartus project in `build/` from `info.yaml` |
+
+## Board controls
+
+| Control | Function |
+| ------- | -------- |
+| `KEY[0]` | Reset while pressed. The MCU can also reset the design (see below) |
+| `SW[5:0]` | PHY 0-5 inputs. Leave them down (0) for bring-up |
+| `LEDR[7:0]` | `uo_out`: 0 UART TX, 1 SCLK_RX, 2 SCLK_TX, 3 MOSI, 7:4 PHY 6-9 |
+| `LEDR[8]` | On when the design is out of reset |
+| `LEDR[9]` | Blinks at about 1.5 Hz when the FPGA is configured and clocked |
+
+After configuration `LEDR[0]` (UART idle) and `LEDR[8]` are on, `LEDR[9]` blinks, and
+the rest are off.
+
+## Wiring
+
+GPIO_0 is header JP1. Header pin numbers are from the DE1-SoC schematic, FPGA pins from
+the Quartus DE1-SoC baseline pinout, Nucleo pins from UM1974 table 18 and the STM32
+functions from DS10693 table 11. Both boards use 3.3 V.
+
+| Signal (chip side) | Direction | GPIO_0 | JP1 pin | FPGA pin | Nucleo pin | STM32 |
+| ------------------ | --------- | ------ | ------- | -------- | ---------- | ----- |
+| SCLK_RX, `uo_out[1]` | FPGA to MCU | [26] | 31 | AE18 | CN7-10 (D13) | PA5, SPI1_SCK |
+| MISO, `ui_in[1]` | MCU to FPGA | [27] | 32 | AE19 | CN7-12 (D12) | PA6, SPI1_MISO |
+| SCLK_TX, `uo_out[2]` | FPGA to MCU | [28] | 33 | AF20 | CN8-6 (D45) | PC10, SPI3_SCK |
+| MOSI, `uo_out[3]` | FPGA to MCU | [29] | 34 | AF21 | CN8-10 (D47) | PC12, SPI3_MOSI |
+| UART RX, `ui_in[0]` | MCU to FPGA | [30] | 35 | AF19 | CN9-6 (D53) | PD5, USART2_TX |
+| UART TX, `uo_out[0]` | FPGA to MCU | [31] | 36 | AG21 | CN9-4 (D52) | PD6, USART2_RX |
+| Reset, active low | MCU to FPGA | [32] | 37 | AF18 | CN9-8 (D54) | PD4, open drain |
+| GND | | | 30 | | CN7-8 | |
+| GND | | | 12 | | CN8-11 | |
+| GND | | GPIO_1 | JP2 pin 30 | | CN9-12 | |
+
+**JP1 pin 11 is 5 V and pin 29 is 3.3 V. Connect neither to the Nucleo.** Pin 11 is next
+to ground pin 12 and pin 29 is next to ground pin 30, so check both before powering up.
+Each board is powered from its own USB or DC supply.
+
+Keep the wires short (10 cm or less), above all the two SCLKs, and use all three grounds.
+The DE1-SoC has 47 ohm series resistors on the GPIO lines.

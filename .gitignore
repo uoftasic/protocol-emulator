@@ -31,3 +31,17 @@ test/block-level-tests/L4-PEm-core/synth_pem_core.py
 .surfer/
 .CONTEXT/
 
+# Quartus (fpga/de1soc/create_project.tcl regenerates the project)
+fpga/de1soc/build/
+db/
+incremental_db/
+output_files/
+*.qws
+
+# STM32 firmware builds
+firmware/**/build/
+firmware/stm32f446/cmsis/
+firmware/**/Debug/
+firmware/**/Release/
+.metadata/
+
