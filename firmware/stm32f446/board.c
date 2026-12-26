@@ -1,0 +1,254 @@
+/*
+ * Pins (UM1974 table 18, DS10693 table 11)
+ *   PA5  AF5 SPI1_SCK   <- SCLK_RX      (AF1 TIM2_ETR while counting edges)
+ *   PA6  AF5 SPI1_MISO  -> MISO
+ *   PC10 AF6 SPI3_SCK   <- SCLK_TX
+ *   PC12 AF6 SPI3_MOSI  <- MOSI
+ *   PD5  AF7 USART2_TX  -> chip UART RX
+ *   PD6  AF7 USART2_RX  <- chip UART TX
+ *   PD4  open drain     -> chip reset, active low (pull-up in the FPGA)
+ *   PD8 / PD9 AF7 USART3, ST-LINK virtual COM port
+ *   PB0 green, PB7 blue, PB14 red LED
+ *
+ * DMA (RM0390 request mapping): SPI1_TX = DMA2 stream 3 channel 3,
+ * SPI3_RX = DMA1 stream 0 channel 0.
+ */
+#include "board.h"
+
+#include "stm32f4xx.h"
+
+#define APB1_HZ 45000000u
+
+volatile uint8_t miso_ring[MISO_RING_SIZE];
+volatile uint8_t mosi_ring[MOSI_RING_SIZE];
+
+static volatile uint32_t ms_ticks;
+
+void SysTick_Handler(void) { ms_ticks++; }
+uint32_t millis(void) { return ms_ticks; }
+uint32_t cycles(void) { return DWT->CYCCNT; }
+
+void delay_us(uint32_t us)
+{
+    uint32_t start = cycles();
+    while (cycles() - start < us * (SYSCLK_HZ / 1000000u)) {
+    }
+}
+
+/* mode: 0 input, 1 output, 2 alternate. speed: 0 low .. 3 very high */
+static void pin_setup(GPIO_TypeDef *port, uint32_t pin, uint32_t mode, uint32_t af, uint32_t speed,
+                      bool open_drain, bool pull_up)
+{
+    port->AFR[pin / 8] = (port->AFR[pin / 8] & ~(0xFu << (4 * (pin % 8)))) | (af << (4 * (pin % 8)));
+    port->OSPEEDR = (port->OSPEEDR & ~(3u << (2 * pin))) | (speed << (2 * pin));
+    port->OTYPER = (port->OTYPER & ~(1u << pin)) | ((open_drain ? 1u : 0u) << pin);
+    port->PUPDR = (port->PUPDR & ~(3u << (2 * pin))) | ((pull_up ? 1u : 0u) << (2 * pin));
+    port->MODER = (port->MODER & ~(3u << (2 * pin))) | (mode << (2 * pin));
+}
+
+/* 180 MHz from the 8 MHz ST-LINK MCO on OSC_IN (bypass), with over-drive */
+static void clock_init(void)
+{
+    RCC->APB1ENR |= RCC_APB1ENR_PWREN;
+    (void)RCC->APB1ENR;
+    PWR->CR |= PWR_CR_VOS;                      /* scale 1 */
+
+    RCC->CR |= RCC_CR_HSEBYP;
+    RCC->CR |= RCC_CR_HSEON;
+    while (!(RCC->CR & RCC_CR_HSERDY)) {
+    }
+    /* 8 MHz / 4 * 180 / 2 = 180 MHz */
+    RCC->PLLCFGR = (4u << RCC_PLLCFGR_PLLM_Pos) | (180u << RCC_PLLCFGR_PLLN_Pos) |
+                   (0u << RCC_PLLCFGR_PLLP_Pos) | (8u << RCC_PLLCFGR_PLLQ_Pos) |
+                   (2u << RCC_PLLCFGR_PLLR_Pos) | RCC_PLLCFGR_PLLSRC_HSE;
+    RCC->CR |= RCC_CR_PLLON;
+
+    PWR->CR |= PWR_CR_ODEN;
+    while (!(PWR->CSR & PWR_CSR_ODRDY)) {
+    }
+    PWR->CR |= PWR_CR_ODSWEN;
+    while (!(PWR->CSR & PWR_CSR_ODSWRDY)) {
+    }
+    while (!(RCC->CR & RCC_CR_PLLRDY)) {
+    }
+
+    FLASH->ACR = FLASH_ACR_ICEN | FLASH_ACR_DCEN | FLASH_ACR_PRFTEN | FLASH_ACR_LATENCY_5WS;
+    while ((FLASH->ACR & FLASH_ACR_LATENCY) != FLASH_ACR_LATENCY_5WS) {
+    }
+    RCC->CFGR = RCC_CFGR_PPRE1_DIV4 | RCC_CFGR_PPRE2_DIV2;  /* APB1 45 MHz, APB2 90 MHz */
+    RCC->CFGR |= RCC_CFGR_SW_PLL;
+    while ((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_PLL) {
+    }
+}
+
+static void uart_init(USART_TypeDef *u, uint32_t baud)
+{
+    u->BRR = (APB1_HZ + baud / 2) / baud;
+    u->CR1 = USART_CR1_TE | USART_CR1_RE | USART_CR1_UE;
+}
+
+void board_init(void)
+{
+    SCB->CPACR |= 0xFu << 20;                   /* FPU */
+    clock_init();
+
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    SysTick_Config(SYSCLK_HZ / 1000u);
+
+    RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN | RCC_AHB1ENR_GPIOBEN | RCC_AHB1ENR_GPIOCEN |
+                    RCC_AHB1ENR_GPIODEN | RCC_AHB1ENR_DMA1EN | RCC_AHB1ENR_DMA2EN;
+    RCC->APB1ENR |= RCC_APB1ENR_USART2EN | RCC_APB1ENR_USART3EN | RCC_APB1ENR_SPI3EN |
+                    RCC_APB1ENR_TIM2EN;
+    RCC->APB2ENR |= RCC_APB2ENR_SPI1EN;
+    (void)RCC->APB2ENR;
+
+    pin_setup(GPIOB, 0, 1, 0, 0, false, false);
+    pin_setup(GPIOB, 7, 1, 0, 0, false, false);
+    pin_setup(GPIOB, 14, 1, 0, 0, false, false);
+
+    chip_reset_pin(false);
+    pin_setup(GPIOD, 4, 1, 0, 0, true, false);
+
+    pin_setup(GPIOD, 5, 2, 7, 1, false, false);
+    pin_setup(GPIOD, 6, 2, 7, 1, false, true);
+    pin_setup(GPIOD, 8, 2, 7, 1, false, false);
+    pin_setup(GPIOD, 9, 2, 7, 1, false, true);
+    uart_init(USART2, CHIP_BAUD);
+    uart_init(USART3, 115200u);
+
+    /* MISO needs the fastest output: its delay is part of the miso_dly window */
+    pin_setup(GPIOA, 5, 2, 5, 3, false, false);
+    pin_setup(GPIOA, 6, 2, 5, 3, false, false);
+    pin_setup(GPIOC, 10, 2, 6, 3, false, false);
+    pin_setup(GPIOC, 12, 2, 6, 3, false, false);
+}
+
+void leds(bool green, bool blue, bool red)
+{
+    GPIOB->BSRR = (green ? 1u << 0 : 1u << 16) | (blue ? 1u << 7 : 1u << 23) |
+                  (red ? 1u << 14 : 1u << 30);
+}
+
+/* ---- UARTs ---- */
+
+void console_putc(char c)
+{
+    while (!(USART3->SR & USART_SR_TXE)) {
+    }
+    USART3->DR = (uint8_t)c;
+}
+
+static int uart_getc(USART_TypeDef *u)
+{
+    /* Reading SR then DR also clears overrun and framing errors */
+    if (!(u->SR & (USART_SR_RXNE | USART_SR_ORE)))
+        return -1;
+    return (int)(u->DR & 0xFFu);
+}
+
+int console_getc(void) { return uart_getc(USART3); }
+int chip_uart_getc(void) { return uart_getc(USART2); }
+bool chip_uart_tx_ready(void) { return (USART2->SR & USART_SR_TXE) != 0; }
+void chip_uart_putc(uint8_t b) { USART2->DR = b; }
+
+void chip_reset_pin(bool assert_reset)
+{
+    GPIOD->BSRR = assert_reset ? 1u << (4 + 16) : 1u << 4;
+}
+
+/* ---- SPI slaves ---- */
+
+static void dma_disable(DMA_Stream_TypeDef *s)
+{
+    s->CR &= ~DMA_SxCR_EN;
+    while (s->CR & DMA_SxCR_EN) {
+    }
+}
+
+void spi_stop(void)
+{
+    dma_disable(DMA2_Stream3);
+    dma_disable(DMA1_Stream0);
+    /* Resetting the peripherals clears the bit counters: this is the re-alignment */
+    RCC->APB2RSTR |= RCC_APB2RSTR_SPI1RST;
+    RCC->APB1RSTR |= RCC_APB1RSTR_SPI3RST;
+    (void)RCC->APB1RSTR;
+    RCC->APB2RSTR &= ~RCC_APB2RSTR_SPI1RST;
+    RCC->APB1RSTR &= ~RCC_APB1RSTR_SPI3RST;
+    (void)RCC->APB1RSTR;
+}
+
+void spi_start(void)
+{
+    spi_stop();
+
+    DMA2->LIFCR = 0x3Fu << 22;                  /* stream 3 flags */
+    DMA2_Stream3->PAR = (uint32_t)&SPI1->DR;
+    DMA2_Stream3->M0AR = (uint32_t)miso_ring;
+    DMA2_Stream3->NDTR = MISO_RING_SIZE;
+    DMA2_Stream3->FCR = 0;                      /* direct mode */
+    DMA2_Stream3->CR = (3u << DMA_SxCR_CHSEL_Pos) | (3u << DMA_SxCR_PL_Pos) | DMA_SxCR_MINC |
+                       DMA_SxCR_CIRC | (1u << DMA_SxCR_DIR_Pos);
+
+    DMA1->LIFCR = 0x3Fu;                        /* stream 0 flags */
+    DMA1_Stream0->PAR = (uint32_t)&SPI3->DR;
+    DMA1_Stream0->M0AR = (uint32_t)mosi_ring;
+    DMA1_Stream0->NDTR = MOSI_RING_SIZE;
+    DMA1_Stream0->FCR = 0;
+    DMA1_Stream0->CR = (0u << DMA_SxCR_CHSEL_Pos) | (3u << DMA_SxCR_PL_Pos) | DMA_SxCR_MINC |
+                       DMA_SxCR_CIRC;
+
+    DMA2_Stream3->CR |= DMA_SxCR_EN;
+    DMA1_Stream0->CR |= DMA_SxCR_EN;
+
+    /* Mode 0 slaves, 8 bits, MSB first, software NSS with SSI = 0 (selected) */
+    SPI3->CR2 = SPI_CR2_RXDMAEN;
+    SPI3->CR1 = SPI_CR1_SSM | SPI_CR1_RXONLY;
+    SPI3->CR1 |= SPI_CR1_SPE;
+
+    SPI1->CR1 = SPI_CR1_SSM;
+    SPI1->CR2 = SPI_CR2_TXDMAEN;
+    SPI1->CR1 |= SPI_CR1_SPE;
+    /* The DMA fills DR at once, so bit 7 of the first byte is on MISO before SCLK starts */
+    delay_us(2);
+}
+
+uint32_t miso_dma_index(void *ctx)
+{
+    (void)ctx;
+    return (MISO_RING_SIZE - DMA2_Stream3->NDTR) % MISO_RING_SIZE;
+}
+
+uint32_t mosi_dma_index(void)
+{
+    return (MOSI_RING_SIZE - DMA1_Stream0->NDTR) % MOSI_RING_SIZE;
+}
+
+/* ---- SCLK_RX edge counter ---- */
+
+void sclk_count_start(void)
+{
+    pin_setup(GPIOA, 5, 2, 1, 3, false, false); /* AF1: TIM2_ETR */
+    TIM2->CR1 = 0;
+    TIM2->ARR = 0xFFFFFFFFu;
+    TIM2->SMCR = TIM_SMCR_ECE;                  /* external clock mode 2, rising edge */
+    TIM2->EGR = TIM_EGR_UG;
+    TIM2->CNT = 0;
+    TIM2->CR1 = TIM_CR1_CEN;
+}
+
+uint32_t sclk_count(void) { return TIM2->CNT; }
+
+void sclk_count_stop(void)
+{
+    TIM2->CR1 = 0;
+    pin_setup(GPIOA, 5, 2, 5, 3, false, false);
+}
+
+uint32_t spi_pin_levels(void)
+{
+    return ((GPIOA->IDR >> 5) & 1u) | (((GPIOC->IDR >> 10) & 1u) << 1) |
+           (((GPIOC->IDR >> 12) & 1u) << 2);
+}
