@@ -49,6 +49,21 @@ Each board is powered from its own USB or DC supply.
 Keep the wires short (10 cm or less), above all the two SCLKs, and use all three grounds.
 The DE1-SoC has 47 ohm series resistors on the GPIO lines.
 
+## On-board devices on the PHY pins
+
+Core programs can reach real devices without extra wires. Pins are from the user manual, tables
+3-13, 3-17 and 3-22, and agree with the schematic.
+
+| PHY | Device signal | FPGA pin |
+| --- | ------------- | -------- |
+| 6, 7, 8, 12 | ADC SCLK, DIN, CONVST (CS_N), DOUT | AK2, AK4, AJ4, AK3 |
+| 10, 11 | I2C SDA, SCL (ADV7180 at 0x40, WM8731 at 0x34) | K12, J12 |
+| 13, 14 | UART TX and RX, on the wires to the MCU | AG21, AF19 |
+
+The user manual names the ADC AD7928, the schematic LTC2308. The board used here has an LTC2308.
+PHY 13 shares its wire with the programmer's TX. The MCU must not send the bytes 0x01 to 0x03 to
+PHY 14 as data: the programmer hears them too and takes them as commands.
+
 ## Build and program
 
 Needs Quartus Prime Lite 18.1 with Cyclone V support. Run in `fpga/de1soc`:
@@ -66,8 +81,7 @@ Quartus 18.1 rejects a few constructs in `gpio_mapping_table.sv`, `pem_core_arra
 and `uart-controller.sv`. `create_project.tcl` rewrites them in the copy it compiles,
 `build/rtl`, and stops if a rewrite no longer matches the source. `src/` is not changed.
 
-Result at 50 MHz: 3,556 ALMs (11 %), worst setup slack +2.820 ns at the SPI outputs and
-+5.679 ns between registers (slow model, 85 C).
+Result at 50 MHz: 3,484 ALMs (11 %), worst setup slack +2.985 ns (slow model, 85 C).
 
 `uart-controller.sv` samples its RX input without a synchronizer. The wrapper adds one, so
 this prototype does not exercise that path as the ASIC will have it.

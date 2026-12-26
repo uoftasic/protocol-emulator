@@ -21,3 +21,7 @@ set_false_path -hold -from [get_ports GPIO_MISO]
 # UART RX goes to a two-flop synchronizer in de1soc_top, reset to one in pem_system.
 set_false_path -from [get_ports {GPIO_UART_RX GPIO_MCU_RST_N KEY[*] SW[*]}]
 set_false_path -to   [get_ports {GPIO_UART_TX LEDR[*] HEX0[*] HEX1[*] HEX2[*] HEX3[*] HEX4[*] HEX5[*]}]
+# ADC (3 MHz) and I2C (100 kHz): inputs go to the two-flop synchronizers in the GPIO mapping
+# table, and every bit phase is at least 8 clocks long.
+set_false_path -from [get_ports {ADC_DOUT FPGA_I2C_SCLK FPGA_I2C_SDAT}]
+set_false_path -to   [get_ports {ADC_SCLK ADC_DIN ADC_CONVST FPGA_I2C_SCLK FPGA_I2C_SDAT TD_RESET_N}]

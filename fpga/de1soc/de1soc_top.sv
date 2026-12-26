@@ -11,7 +11,12 @@
 //   LEDR[7:0]       <- uo_out
 //   LEDR[8]         <- design is out of reset
 //   LEDR[9]         <- clock heartbeat, about 1.5 Hz
-//   GPIO_0[26..32]  <-> STM32 (see the localparams below and README.md)
+//   GPIO_0[26..32]  <-> STM32 (see README.md)
+//
+// PHY pins go to devices on the board, so protocol programs talk to real peers:
+//   PHY 6-8, 12     ADC: SCLK, DIN, CONVST/CS_N, DOUT
+//   PHY 10, 11      I2C bus: SDA, SCL (ADV7180 TV decoder, WM8731 audio codec)
+//   PHY 13, 14      the UART wires to the MCU: TX, RX (shared with the programmer)
 // -----------------------------------------------------------------------------
 
 `default_nettype none
@@ -35,7 +40,18 @@ module de1soc_top (
     output wire        GPIO_MOSI,       // GPIO_0[29]  uo_out[3]
     input  wire        GPIO_UART_RX,    // GPIO_0[30]  ui_in[0], from the MCU TX
     output wire        GPIO_UART_TX,    // GPIO_0[31]  uo_out[0], to the MCU RX
-    input  wire        GPIO_MCU_RST_N   // GPIO_0[32]  reset from the MCU, active low
+    input  wire        GPIO_MCU_RST_N,  // GPIO_0[32]  reset from the MCU, active low
+
+    // On-board ADC. The user manual lists an AD7928, the schematic an LTC2308 on the same pins.
+    output wire        ADC_SCLK,
+    output wire        ADC_DIN,
+    output wire        ADC_CONVST,      // CS_N on the AD7928
+    input  wire        ADC_DOUT,
+
+    // On-board I2C bus, with external pull-ups
+    inout  wire        FPGA_I2C_SCLK,
+    inout  wire        FPGA_I2C_SDAT,
+    output wire        TD_RESET_N       // ADV7180 reset: it answers on I2C only when high
 );
 
     wire [7:0] ui_in;
@@ -58,8 +74,17 @@ module de1soc_top (
     // sample, so extra flops here would shift the window being measured.
     assign ui_in = {SW[5:0], GPIO_MISO, uart_rx_sync[1]};
 
-    // PHY 10-17 are not brought out. A driven pin reads back its own output, as a pad does.
-    assign uio_in = uio_out & uio_oe;
+    // PHY 10-17 (uio). PHY 10 and 11 are real tri-state pads on the I2C bus. PHY 12 and 14
+    // are inputs here. The rest are not brought out: a driven pin reads back its own output.
+    assign FPGA_I2C_SDAT = uio_oe[0] ? uio_out[0] : 1'bz;
+    assign FPGA_I2C_SCLK = uio_oe[1] ? uio_out[1] : 1'bz;
+    assign uio_in = {uio_out[7:5] & uio_oe[7:5], uart_rx_sync[1], uio_out[3] & uio_oe[3],
+                     ADC_DOUT, FPGA_I2C_SCLK, FPGA_I2C_SDAT};
+
+    assign ADC_SCLK   = uo_out[4];
+    assign ADC_DIN    = uo_out[5];
+    assign ADC_CONVST = uo_out[6];
+    assign TD_RESET_N = 1'b1;
 
     tt_um_uoftasic_protocol_emulator u_chip (
         .ui_in   (ui_in),
@@ -72,7 +97,9 @@ module de1soc_top (
         .rst_n   (rst_n)
     );
 
-    assign GPIO_UART_TX = uo_out[0];
+    // The programmer's TX and PHY 13 share the wire to the MCU. Both idle high, and PHY 13
+    // has no effect until a program enables it, so the programmer works as before.
+    assign GPIO_UART_TX = uo_out[0] & (uio_out[3] | ~uio_oe[3]);
     assign GPIO_SCLK_RX = uo_out[1];
     assign GPIO_SCLK_TX = uo_out[2];
     assign GPIO_MOSI    = uo_out[3];

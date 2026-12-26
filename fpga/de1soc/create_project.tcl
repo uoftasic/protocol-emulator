@@ -134,8 +134,18 @@ pin GPIO_UART_RX   AF19   ;# GPIO_0[30]
 pin GPIO_UART_TX   AG21   ;# GPIO_0[31]
 pin GPIO_MCU_RST_N AF18   ;# GPIO_0[32]
 
-# Defined levels while the MCU is absent or in reset: UART idle, not in reset
-foreach port {GPIO_UART_RX GPIO_MCU_RST_N GPIO_MISO} {
+# On-board ADC and I2C bus (user manual tables 3-22, 3-13 and 3-17, same pins in the schematic)
+pin ADC_CONVST    AJ4
+pin ADC_DOUT      AK3
+pin ADC_DIN       AK4
+pin ADC_SCLK      AK2
+pin FPGA_I2C_SCLK J12
+pin FPGA_I2C_SDAT K12
+pin TD_RESET_N    F6
+
+# Defined levels while the MCU is absent or in reset: UART idle, not in reset. ADC_DOUT is
+# high impedance between conversions.
+foreach port {GPIO_UART_RX GPIO_MCU_RST_N GPIO_MISO ADC_DOUT} {
     set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to $port
 }
 # Moderate drive on the jumper wires, to limit ringing. The board adds 47 ohm in series.
