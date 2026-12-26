@@ -1,0 +1,76 @@
+/* Flat C interface to pem_link_proto for ctypes: one link, one MISO ring, a test pattern. */
+#include <string.h>
+
+#include "pem_link_proto.h"
+
+#define RING 256u
+
+static pem_link_t link_;
+static volatile uint8_t ring[RING];
+static uint32_t dma, rx_len[PEM_NUM_SM], rx_err[PEM_NUM_SM];
+
+static uint8_t pattern(uint32_t sm, uint32_t pos)
+{
+    return (uint8_t)(((pos + 1u) * 0x9E3779B1u + sm * 0x5851F42Du) >> 24);
+}
+
+static uint32_t dma_index(void *ctx)
+{
+    (void)ctx;
+    return dma % RING;
+}
+
+static void on_data(void *ctx, uint8_t sm, const uint8_t *data, uint8_t len)
+{
+    (void)ctx;
+    for (uint8_t i = 0; i < len; i++, rx_len[sm]++)
+        rx_err[sm] += data[i] != pattern(sm, rx_len[sm]);
+}
+
+void cs_init(void)
+{
+    pem_link_init(&link_, ring, RING, 8, 5);
+    link_.dma_index = dma_index;
+    link_.on_data = on_data;
+    dma = 0;
+    memset(rx_len, 0, sizeof rx_len);
+    memset(rx_err, 0, sizeof rx_err);
+}
+
+/* The DMA moves the next ring byte to the SPI data register. */
+uint8_t cs_dma_next(void) { return ring[dma++ % RING]; }
+void cs_rx_byte(uint8_t b, uint32_t ms) { pem_link_rx_byte(&link_, b, ms); }
+void cs_service(uint32_t ms) { pem_link_service(&link_, ms); }
+
+/* Queue pattern bytes up to stream position total. */
+void cs_fill(uint8_t sm, uint32_t total)
+{
+    while (link_.sm[sm].end < total) {
+        uint8_t b = pattern(sm, link_.sm[sm].end);
+        if (!pem_link_write(&link_, sm, &b, 1))
+            break;
+    }
+}
+
+/* Skip n bytes; returns 1 if there is data behind the gap, which is what triggers the NACK. */
+int cs_gap(uint8_t sm, uint32_t n)
+{
+    if (link_.sm[sm].end - link_.sm[sm].next <= n)
+        return 0;
+    pem_link_inject_gap(&link_, sm, n);
+    return 1;
+}
+
+uint32_t cs_next(uint8_t sm) { return link_.sm[sm].next; }
+uint32_t cs_acked(uint8_t sm) { return link_.sm[sm].acked; }
+uint32_t cs_rx_len(uint8_t sm) { return rx_len[sm]; }
+uint32_t cs_rx_err(uint8_t sm) { return rx_err[sm]; }
+uint32_t cs_nacks(uint8_t sm) { return link_.sm[sm].nacks; }
+uint32_t cs_watchdogs(uint8_t sm) { return link_.sm[sm].watchdogs; }
+uint32_t cs_bad(void)
+{
+    uint32_t n = link_.parser.bad_bytes;
+    for (int i = 0; i < (int)PEM_NUM_SM; i++)
+        n += link_.sm[i].bad_acks;
+    return n;
+}

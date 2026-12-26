@@ -48,3 +48,26 @@ Each board is powered from its own USB or DC supply.
 
 Keep the wires short (10 cm or less), above all the two SCLKs, and use all three grounds.
 The DE1-SoC has 47 ohm series resistors on the GPIO lines.
+
+## Build and program
+
+Needs Quartus Prime Lite 18.1 with Cyclone V support. Run in `fpga/de1soc`:
+
+```powershell
+quartus_sh -t create_project.tcl
+cd build
+quartus_sh --flow compile de1soc_top
+quartus_pgm -c "DE-SoC [USB-1]" -m jtag -o "p;output_files/de1soc_top.sof@2"
+```
+
+The configuration is lost at power-off. The FPGA is the second device in the JTAG chain.
+
+Quartus 18.1 rejects a few constructs in `gpio_mapping_table.sv`, `pem_core_array.sv`
+and `uart-controller.sv`. `create_project.tcl` rewrites them in the copy it compiles,
+`build/rtl`, and stops if a rewrite no longer matches the source. `src/` is not changed.
+
+Result at 50 MHz: 3,556 ALMs (11 %), worst setup slack +2.820 ns at the SPI outputs and
++5.679 ns between registers (slow model, 85 C).
+
+`uart-controller.sv` samples its RX input without a synchronizer. The wrapper adds one, so
+this prototype does not exercise that path as the ASIC will have it.
