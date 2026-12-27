@@ -237,9 +237,9 @@ static bool i2c_transfer(uint8_t addr, const uint8_t *wr, uint32_t len, uint8_t 
     return acked;
 }
 
-static void stage6_i2c(void)
+static void stage6_i2c(const pem_program_t *prog)
 {
-    if (!stage6_start(SM_I2C, &pem_prog_i2c))
+    if (!stage6_start(SM_I2C, prog))
         return;
     const uint8_t ident_reg = 0x11, bright_reg = 0x0A;
     uint8_t ident = 0, saved = 0, back = 0;
@@ -249,8 +249,10 @@ static void stage6_i2c(void)
     print("  ADV7180 at 0x40: %s, IDENT register 0x11 = 0x%02X\n", ok ? "ACK" : "NO ACK", ident);
     check(ok && ident == 0x1C, "ADV7180 IDENT", ident, 0x1C);
     check(!i2c_transfer(0x60, NULL, 0, NULL, 0) && i2c_timeouts == 0, "absent address 0x60: no ACK", 0, 0);
-    ok = i2c_transfer(WM8731_ADDR, NULL, 0, NULL, 0);
-    check(ok, "WM8731 at 0x34 acknowledges", ok, 1);
+    uint32_t codec_acks = 0;
+    for (int i = 0; i < 1000; i++)
+        codec_acks += i2c_transfer(WM8731_ADDR, NULL, 0, NULL, 0);
+    check(codec_acks == 1000, "WM8731 at 0x34, ACKs", codec_acks, 1000);
 
     /* Write and read back a harmless register (picture brightness), then restore it */
     i2c_transfer(ADV7180_ADDR, &bright_reg, 1, &saved, 1);

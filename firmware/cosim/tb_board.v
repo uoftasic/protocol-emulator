@@ -11,6 +11,13 @@
 module tb_board;
     parameter MISO_DELAY_NS = 22;
     parameter ADC_AD7928 = 0;
+    parameter I2C_FAST = 0;
+    // I2C limits in ns, standard mode or fast mode
+    localparam T_LOW = I2C_FAST ? 1300 : 4700, T_HIGH = I2C_FAST ? 600 : 4000;
+    localparam T_SU_STA = I2C_FAST ? 600 : 4700, T_HD_STA = I2C_FAST ? 600 : 4000;
+    localparam T_SU_STO = I2C_FAST ? 600 : 4000, T_BUF = I2C_FAST ? 1300 : 4700;
+    localparam T_SU_DAT = I2C_FAST ? 100 : 250, T_SCL = I2C_FAST ? 2500 : 10000;
+    localparam T_VD = I2C_FAST ? 900 : 100;     // SDA of the device, after SCL falls
 
     reg  clk = 1'b0;
     reg  rst_n = 1'b0;
@@ -109,23 +116,23 @@ module tb_board;
     integer    i2c_bit = 0;     // 0-7 data, 8 ACK
     reg        i2c_pull = 1'b0, i2c_on = 1'b0, i2c_read = 1'b0, i2c_first = 1'b0, i2c_sub = 1'b0;
     reg        i2c_acked = 1'b0, i2c_started = 1'b0;
-    realtime   t_scl = 0, t_sda = 0, t_free = 0;
+    realtime   t_scl = 0, t_sda = 0, t_free = 0, t_rise = -1.0e6, scl_min = 1.0e6;
     integer    k;
-    assign #100 sda = i2c_pull ? 1'b0 : 1'bz;
+    assign #(T_VD) sda = i2c_pull ? 1'b0 : 1'bz;
     initial begin
         for (k = 0; k < 256; k = k + 1) regs[k] = 8'h00;
         regs[8'h11] = 8'h1C;
     end
 
-    always @(sda) if (rst_n && td_reset_n) begin
+    always @(sda) if (rst_n && td_reset_n && $realtime > 2000) begin   // the model has settled
         if (scl === 1'b1 && $realtime - t_scl > 1) begin
-            if (!sda) begin     // START: 4.7 us set-up and bus free time
+            if (!sda) begin     // START
                 i2c_starts = i2c_starts + 1;
-                if ($realtime - t_scl < 4700 || $realtime - t_free < 4700) i2c_errors = i2c_errors + 1;
+                if ($realtime - t_scl < T_SU_STA || $realtime - t_free < T_BUF) i2c_errors = i2c_errors + 1;
                 i2c_bit = 0; i2c_on = 1'b1; i2c_first = 1'b1; i2c_read = 1'b0; i2c_pull = 1'b0;
-            end else begin      // STOP: 4 us set-up
+            end else begin      // STOP
                 i2c_stops = i2c_stops + 1;
-                if ($realtime - t_scl < 4000) i2c_errors = i2c_errors + 1;
+                if ($realtime - t_scl < T_SU_STO) i2c_errors = i2c_errors + 1;
                 i2c_on = 1'b0; i2c_pull = 1'b0;
                 t_free = $realtime;
             end
@@ -133,7 +140,10 @@ module tb_board;
         t_sda = $realtime;
     end
     always @(posedge scl) if (rst_n) begin
-        if ($realtime - t_scl < 4700 || $realtime - t_sda < 250) i2c_errors = i2c_errors + 1;
+        if ($realtime - t_scl < T_LOW || $realtime - t_sda < T_SU_DAT) i2c_errors = i2c_errors + 1;
+        if ($realtime - t_rise < T_SCL) i2c_errors = i2c_errors + 1;
+        if ($realtime - t_rise < scl_min) scl_min = $realtime - t_rise;
+        t_rise = $realtime;
         t_scl = $realtime;
         if (i2c_on) begin
             if (i2c_bit < 8) i2c_shift = {i2c_shift[6:0], sda};
@@ -141,7 +151,9 @@ module tb_board;
         end
     end
     always @(negedge scl) if (rst_n) begin
-        if ($realtime - t_scl < 4000) i2c_errors = i2c_errors + 1;
+        if ($realtime - t_scl < T_HIGH) i2c_errors = i2c_errors + 1;
+        if (i2c_on && i2c_first && i2c_bit == 0 && !i2c_started && $realtime - t_sda < T_HD_STA)
+            i2c_errors = i2c_errors + 1;
         t_scl = $realtime;
         if (i2c_on && t_sda < t_scl) begin
             // The falling edge right after START does not end a bit

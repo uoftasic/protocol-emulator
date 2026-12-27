@@ -21,11 +21,11 @@ set_false_path -hold -from [get_ports GPIO_MISO]
 # UART RX goes to a two-flop synchronizer in de1soc_top, reset to one in pem_system.
 set_false_path -from [get_ports {GPIO_UART_RX GPIO_MCU_RST_N KEY[*] SW[*]}]
 set_false_path -to   [get_ports {GPIO_UART_TX LEDR[*] HEX0[*] HEX1[*] HEX2[*] HEX3[*] HEX4[*] HEX5[*]}]
-# SPI slave port: the inputs go to the two-flop synchronizers in the GPIO mapping table. MISO is
-# part of the reply time of the slave, so clock to pad is kept to 15 ns.
-set_false_path -from [get_ports {GPIO_SLV_SCLK GPIO_SLV_MOSI GPIO_SLV_CS_N}]
-set_output_delay -clock CLOCK_50 -max 5.0 [get_ports GPIO_SLV_MISO]
-set_output_delay -clock CLOCK_50 -min 0.0 [get_ports GPIO_SLV_MISO]
+# SPI port to the MCU: the inputs go to the two-flop synchronizers in the GPIO mapping table. MISO
+# is part of the reply time of a slave, so clock to pad is kept to 15 ns, as for the other outputs.
+set_false_path -from [get_ports {GPIO_SPI_*}]
+set_output_delay -clock CLOCK_50 -max 5.0 [get_ports {GPIO_SPI_*}]
+set_output_delay -clock CLOCK_50 -min 0.0 [get_ports {GPIO_SPI_*}]
 # ADC (3 MHz) and I2C (100 kHz): inputs go to the two-flop synchronizers in the GPIO mapping
 # table, and every bit phase is at least 8 clocks long.
 set_false_path -from [get_ports {ADC_DOUT FPGA_I2C_SCLK FPGA_I2C_SDAT}]

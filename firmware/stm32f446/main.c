@@ -9,9 +9,10 @@
  *   6  UART, SPI and I2C programs on the cores, against real devices
  *   7  Ethernet frames through the RMII programs, looped back in the FPGA; e: 30 s per line
  *   8  a core as SPI slave of this MCU (needs four extra wires); s: 6 s per line
+ *   9  a core as SPI master of this MCU, on the same wires; m: 6 s per line
  *   l  60 s soak at /4 with the best miso_dly of the last sweep (3 if there was none)
  *   b  what limits the echo rate: CPU speed and link settings
- *   a  2 to 8
+ *   a  2 to 9
  *   r  reset the chip
  * Every check prints PASS or FAIL, and each command ends with a "DONE" line.
  */
@@ -485,6 +486,7 @@ static void soak(void)
 #include "stage6.inc"
 #include "stage7.inc"
 #include "stage8.inc"
+#include "stage9.inc"
 
 /* What limits the echo rate? The same load with the CPU at full and half speed, and with
  * larger MOSI records and fewer ACKs. */
@@ -526,7 +528,7 @@ int main(void)
     board_init();
     leds(false, true, false);
     chip_reset();
-    print("\nPEm bring-up firmware. Commands: 2 3 4 5 6 7 8 b l e s a r\n");
+    print("\nPEm bring-up firmware. Commands: 2 3 4 5 6 7 8 9 b l e s m a r\n");
 
     for (;;) {
         int c = console_getc();
@@ -541,13 +543,15 @@ int main(void)
         case '5': stage5(); break;
         case 'l': soak(); break;
         case 'b': bench(); break;
-        case '6': stage6_spi(); stage6_i2c(); break;
+        case '6': stage6_spi(); stage6_i2c(&pem_prog_i2c); stage6_i2c(&pem_prog_i2c_400k); break;
         case '7': stage7(2000); break;
         case 'e': stage7(30000); break;
         case '8': stage8(1000); break;
         case 's': stage8(6000); break;
+        case '9': stage9(1000); break;
+        case 'm': stage9(6000); break;
         case 'a': stage2(); stage3(); stage4(); stage5();
-            stage6_spi(); stage6_i2c(); stage7(2000); stage8(1000); break;
+            stage6_spi(); stage6_i2c(&pem_prog_i2c); stage6_i2c(&pem_prog_i2c_400k); stage7(2000); stage8(1000); stage9(1000); break;
         case 'r': chip_reset(); print("chip reset\n"); break;
         default: continue;
         }

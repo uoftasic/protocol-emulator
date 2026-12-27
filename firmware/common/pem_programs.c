@@ -73,6 +73,36 @@ const pem_program_t pem_prog_spi_adc = {
     .num_pins = 4, .pins = {{7, 0}, {6, 1}, {8, 2}, {12, 3}},
 };
 
+/* ---- SPI master, modes 0 to 3, MSB first: VIO0 MOSI, VIO1 SCLK (side-set), VIO2 CS_N, VIO3 MISO ----
+ * One cycle is 2 divided clocks. SCLK has a period of 6 cycles, 12 clocks. MISO is sampled 2
+ * clocks before the instruction, in the input flip-flops: 4 clocks into the active half (CPHA 0)
+ * or at the edge back to idle (CPHA 1). */
+#define NOP(d)              MOV(Y, Y, d)
+#define SPI_MASTER(cpol, bit0, bit1) { \
+    SET(IN_BASE, 3, SIDE1(cpol, 0)), \
+    OUT(Y, 8, SIDE1(cpol, 0)),          /* 1: wait for a frame: its length minus 1 */ \
+    SET(PINS, 0, SIDE1(cpol, 2)),       /*    CS_N low */ \
+    SET(X, 7, SIDE1(cpol, 0)),          /* 3: next byte */ \
+    bit0, bit1,                         /* 4: MOSI and the two edges */ \
+    IN(PINS, 1, SIDE1(cpol, 0)), \
+    JMP(X_DEC, 4, SIDE1(cpol, 0)), \
+    JMP(Y_DEC, 3, SIDE1(cpol, 0)), \
+    SET(PINS, 4, SIDE1(cpol, 7)) }      /*    CS_N high for at least 9 cycles */
+#define SPI_MASTER_CPHA0(cpol) SPI_MASTER(cpol, OUT(PINS, 1, SIDE1(cpol, 0)), NOP(SIDE1(!(cpol), 2)))
+#define SPI_MASTER_CPHA1(cpol) SPI_MASTER(cpol, OUT(PINS, 1, SIDE1(!(cpol), 2)), NOP(SIDE1(cpol, 0)))
+
+static const uint16_t spi_master_words[4][10] = {
+    SPI_MASTER_CPHA0(0), SPI_MASTER_CPHA1(0), SPI_MASTER_CPHA0(1), SPI_MASTER_CPHA1(1),
+};
+
+#define SPI_MASTER_PROG(mode) { \
+    .name = "SPI master, mode " #mode, .words = spi_master_words[mode], .len = 10, .wrap_to = 1, \
+    .shift_ctrl = 0xC, .clkdiv = 0x0010, .pin_ctrl = 0x0101, .pin_out = 0x4 | ((mode) & 2), .pin_dir = 0x7, \
+    .num_pins = 4, .pins = {{7, 0}, {6, 1}, {8, 2}, {12, 3}} }
+
+const pem_program_t pem_prog_spi_master[4] = {SPI_MASTER_PROG(0), SPI_MASTER_PROG(1), SPI_MASTER_PROG(2),
+                                              SPI_MASTER_PROG(3)};
+
 /* ---- SPI slave, 8-bit bytes, MSB first: VIO0 MISO, VIO1 MOSI, VIO2 SCLK, VIO3 CS_N ----
  * Inputs pass two flip-flops, so MISO changes 4 to 5 clocks after the SCLK edge. The first bit
  * is on MISO before CS_N falls. The loop takes 8 clocks per bit, 10 with the CS_N check. */
@@ -140,6 +170,13 @@ static const uint16_t i2c_words[] = {
 const pem_program_t pem_prog_i2c = {
     .name = "I2C master", .words = i2c_words, .len = 19, .shift_ctrl = 0xC,
     .clkdiv = 0x00C8, .pin_out = 0x2, .pin_dir = 0x2,
+    .num_pins = 2, .pins = {{10, 0}, {11, 1}},
+};
+
+/* Fast mode. One cycle is 6 clocks (120 ns): SCL is high for 0.96 us and low for 1.56 us. */
+const pem_program_t pem_prog_i2c_400k = {
+    .name = "I2C master, 400 kHz", .words = i2c_words, .len = 19, .shift_ctrl = 0xC,
+    .clkdiv = 0x0030, .pin_out = 0x2, .pin_dir = 0x2,
     .num_pins = 2, .pins = {{10, 0}, {11, 1}},
 };
 

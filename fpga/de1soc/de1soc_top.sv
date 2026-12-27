@@ -16,7 +16,8 @@
 // PHY pins go to devices on the board, so protocol programs talk to real peers:
 //   PHY 6-8, 12     ADC: SCLK, DIN, CONVST/CS_N, DOUT
 //   PHY 0-2         also read PHY 6-8 back: RMII TXD0, TXD1, TX_EN into RXD0, RXD1, CRS_DV
-//   PHY 3-5, 9      SPI slave: SCLK, MOSI, CS_N, MISO, wired to an SPI master in the MCU
+//   PHY 3-5, 9      SPI slave: SCLK, MOSI, CS_N, MISO, wired to an SPI port of the MCU
+//   PHY 15          high: the same four wires carry the SPI master, PHY 6-8 and 12, instead
 //   PHY 10, 11      I2C bus: SDA, SCL (ADV7180 TV decoder, WM8731 audio codec)
 //   PHY 13, 14      the UART wires to the MCU: TX, RX (shared with the programmer)
 // -----------------------------------------------------------------------------
@@ -44,11 +45,11 @@ module de1soc_top (
     output wire        GPIO_UART_TX,    // GPIO_0[31]  uo_out[0], to the MCU RX
     input  wire        GPIO_MCU_RST_N,  // GPIO_0[32]  reset from the MCU, active low
 
-    // SPI slave port: the MCU is the master of a core that runs an SPI slave program
-    input  wire        GPIO_SLV_SCLK,   // GPIO_0[33]  ui_in[5], PHY 3
-    input  wire        GPIO_SLV_MOSI,   // GPIO_0[34]  ui_in[6], PHY 4
-    input  wire        GPIO_SLV_CS_N,   // GPIO_0[25]  ui_in[7], PHY 5
-    output wire        GPIO_SLV_MISO,   // GPIO_0[35]  uo_out[7], PHY 9
+    // SPI port to the MCU. PHY 15 low: a core is the slave, PHY 15 high: a core is the master
+    inout  wire        GPIO_SPI_SCLK,   // GPIO_0[33]  PHY 3 (in)  or PHY 6 (out)
+    inout  wire        GPIO_SPI_MOSI,   // GPIO_0[34]  PHY 4 (in)  or PHY 7 (out)
+    inout  wire        GPIO_SPI_CS_N,   // GPIO_0[25]  PHY 5 (in)  or PHY 8 (out)
+    inout  wire        GPIO_SPI_MISO,   // GPIO_0[35]  PHY 9 (out) or PHY 12 (in)
 
     // On-board ADC. The user manual lists an AD7928, the schematic an LTC2308 on the same pins.
     output wire        ADC_SCLK,
@@ -83,16 +84,22 @@ module de1soc_top (
     // PHY 6-8 loop back to PHY 0-2 while SW[2:0] are down, so the RMII programs can run without
     // an Ethernet PHY. No other program uses PHY 0-2. PHY 3-5 are the SPI slave inputs while
     // SW[5:3] are down.
-    assign ui_in = {SW[5:3] | {GPIO_SLV_CS_N, GPIO_SLV_MOSI, GPIO_SLV_SCLK}, SW[2:0] | uo_out[6:4],
+    assign ui_in = {SW[5:3] | {GPIO_SPI_CS_N, GPIO_SPI_MOSI, GPIO_SPI_SCLK}, SW[2:0] | uo_out[6:4],
                     GPIO_MISO, uart_rx_sync[1]};
-    assign GPIO_SLV_MISO = uo_out[7];
+
+    // PHY 15 is low after reset, so the FPGA drives only MISO until a program asks for more.
+    wire spi_master = uio_oe[5] & uio_out[5];
+    assign GPIO_SPI_SCLK = spi_master ? uo_out[4] : 1'bz;
+    assign GPIO_SPI_MOSI = spi_master ? uo_out[5] : 1'bz;
+    assign GPIO_SPI_CS_N = spi_master ? uo_out[6] : 1'bz;
+    assign GPIO_SPI_MISO = spi_master ? 1'bz : uo_out[7];
 
     // PHY 10-17 (uio). PHY 10 and 11 are real tri-state pads on the I2C bus. PHY 12 and 14
     // are inputs here. The rest are not brought out: a driven pin reads back its own output.
     assign FPGA_I2C_SDAT = uio_oe[0] ? uio_out[0] : 1'bz;
     assign FPGA_I2C_SCLK = uio_oe[1] ? uio_out[1] : 1'bz;
     assign uio_in = {uio_out[7:5] & uio_oe[7:5], uart_rx_sync[1], uio_out[3] & uio_oe[3],
-                     ADC_DOUT, FPGA_I2C_SCLK, FPGA_I2C_SDAT};
+                     spi_master ? GPIO_SPI_MISO : ADC_DOUT, FPGA_I2C_SCLK, FPGA_I2C_SDAT};
 
     assign ADC_SCLK   = uo_out[4];
     assign ADC_DIN    = uo_out[5];

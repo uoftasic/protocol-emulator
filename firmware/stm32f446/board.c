@@ -8,10 +8,10 @@
  *   PD6  AF7 USART2_RX  <- chip UART TX
  *   PD4  open drain     -> chip reset, active low (pull-up in the FPGA)
  *   PD8 / PD9 AF7 USART3, ST-LINK virtual COM port
- *   PE2  AF5 SPI4_SCK   -> SCLK of the SPI slave program
- *   PE6  AF5 SPI4_MOSI  -> its MOSI
- *   PE5  AF5 SPI4_MISO  <- its MISO
- *   PE4  output         -> its CS_N
+ *   PE2  AF5 SPI4_SCK   -> SCLK of the SPI slave program    <- or of the SPI master program
+ *   PE6  AF5 SPI4_MOSI  -> its MOSI                         <-
+ *   PE5  AF5 SPI4_MISO  <- its MISO                         ->
+ *   PE4  output         -> its CS_N                         <- AF5 SPI4_NSS, EXTI4
  *   PB0 green, PB7 blue, PB14 red LED
  *
  * DMA (RM0390 request mapping): SPI1_TX = DMA2 stream 3 channel 3,
@@ -128,8 +128,7 @@ void board_init(void)
     pin_setup(GPIOA, 6, 2, 5, 3, false, false);
     pin_setup(GPIOC, 10, 2, 6, 3, false, false);
     pin_setup(GPIOC, 12, 2, 6, 3, false, false);
-    pin_setup(GPIOE, 5, 0, 0, 0, false, true);
-    spim_wires(4);
+    spim_release();
 }
 
 void board_sysclk(uint32_t mhz)
@@ -343,3 +342,73 @@ void spim_transfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
 }
 
 bool spim_busy(void) { return (DMA2_Stream0->CR & DMA_SxCR_EN) || (SPI4->SR & SPI_SR_BSY); }
+
+void spim_release(void)
+{
+    NVIC_DisableIRQ(EXTI4_IRQn);
+    dma_disable(DMA2_Stream0);
+    dma_disable(DMA2_Stream1);
+    for (uint32_t pin = 2; pin <= 6; pin++)
+        if (pin != 3)
+            pin_setup(GPIOE, pin, 0, 0, 0, false, true);
+    SPI4->CR1 = 0;
+}
+
+/* ---- SPI slave for the SPI master program ---- */
+
+volatile uint8_t spis_ring[SPIS_RING_SIZE];
+static volatile uint32_t frame_count;
+static volatile uint16_t frame_end[64];
+
+uint32_t spis_index(void) { return (SPIS_RING_SIZE - DMA2_Stream0->NDTR) % SPIS_RING_SIZE; }
+uint32_t spis_frames(void) { return frame_count; }
+uint32_t spis_frame_end(uint32_t n) { return frame_end[n % 64]; }
+
+/* CS_N went high. The next byte takes at least 2 us, so the DMA index is still that of the frame end. */
+void EXTI4_IRQHandler(void)
+{
+    EXTI->PR = 1u << 4;
+    frame_end[frame_count % 64] = (uint16_t)spis_index();
+    frame_count++;
+    __DSB();
+}
+
+void spis_start(uint8_t mode, const uint8_t *tx, uint32_t len)
+{
+    spim_release();
+    RCC->APB2RSTR |= RCC_APB2RSTR_SPI4RST;
+    (void)RCC->APB2RSTR;
+    RCC->APB2RSTR &= ~RCC_APB2RSTR_SPI4RST;
+    (void)RCC->APB2RSTR;
+    for (uint32_t pin = 2; pin <= 6; pin++)
+        if (pin != 3)
+            pin_setup(GPIOE, pin, 2, 5, pin == 5 ? 2 : 0, false, true);
+
+    DMA2->LIFCR = 0x3Fu | 0x3Fu << 6;
+    DMA2_Stream0->PAR = DMA2_Stream1->PAR = (uint32_t)&SPI4->DR;
+    DMA2_Stream0->FCR = DMA2_Stream1->FCR = 0;
+    DMA2_Stream0->M0AR = (uint32_t)spis_ring;
+    DMA2_Stream0->NDTR = SPIS_RING_SIZE;
+    DMA2_Stream1->M0AR = (uint32_t)tx;
+    DMA2_Stream1->NDTR = len;
+    DMA2_Stream0->CR = (4u << DMA_SxCR_CHSEL_Pos) | (3u << DMA_SxCR_PL_Pos) | DMA_SxCR_MINC | DMA_SxCR_CIRC;
+    DMA2_Stream1->CR = (4u << DMA_SxCR_CHSEL_Pos) | (3u << DMA_SxCR_PL_Pos) | DMA_SxCR_MINC | DMA_SxCR_CIRC |
+                       (1u << DMA_SxCR_DIR_Pos);
+    DMA2_Stream0->CR |= DMA_SxCR_EN;
+    DMA2_Stream1->CR |= DMA_SxCR_EN;
+    SPI4->CR2 = SPI_CR2_RXDMAEN | SPI_CR2_TXDMAEN;
+    SPI4->CR1 = mode & 3u;                      /* slave, NSS from the pin */
+    SPI4->CR1 |= SPI_CR1_SPE;
+
+    frame_count = 0;
+    RCC->APB2ENR |= RCC_APB2ENR_SYSCFGEN;
+    (void)RCC->APB2ENR;
+    SYSCFG->EXTICR[1] = (SYSCFG->EXTICR[1] & ~0xFu) | 4u;      /* EXTI4 = PE4 */
+    EXTI->RTSR |= 1u << 4;
+    EXTI->IMR |= 1u << 4;
+    EXTI->PR = 1u << 4;     /* set by the edges of the run before */
+    (void)EXTI->PR;         /* the flag must be clear before the NVIC is, or it sets it again */
+    __DSB();
+    NVIC_ClearPendingIRQ(EXTI4_IRQn);
+    NVIC_EnableIRQ(EXTI4_IRQn);
+}

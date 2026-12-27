@@ -47,6 +47,11 @@ extern const pem_program_t pem_prog_uart_rx;    /* PHY 14 */
  * before each frame, which is the conversion time of an LTC2308. */
 extern const pem_program_t pem_prog_spi_adc;
 
+/* SPI master, modes 0 to 3 (the index), MSB first, full duplex, 4.17 MHz divided by .clkdiv.
+ * PHY 6 SCLK, 7 MOSI, 8 CS_N, 12 MISO. Link bytes of a frame: its length minus 1 (1 to 256
+ * bytes), then the data. As many bytes come back. CS_N is low for the whole frame. */
+extern const pem_program_t pem_prog_spi_master[4];
+
 /* SPI slave, modes 0 to 3 (the index), MSB first, full duplex. PHY 3 SCLK, 4 MOSI, 9 MISO, 5 CS_N.
  * The link must supply the reply bytes in advance: an empty FIFO loses bit alignment.
  * pem_prog_spi_slave does not look at CS_N. pem_prog_spi_slave_cs (mode 0) ignores clocks with
@@ -59,6 +64,7 @@ extern const pem_program_t pem_prog_spi_slave_cs;
  * The unit is one byte plus its acknowledge, with an optional START before and STOP after.
  * Each unit takes two link bytes and returns two: the byte on the bus, and the ACK bit. */
 extern const pem_program_t pem_prog_i2c;
+extern const pem_program_t pem_prog_i2c_400k;   /* 397 kHz, otherwise the same */
 void pem_i2c_unit(uint8_t out[2], bool start, uint8_t data, bool drive_ack, bool stop);
 
 /* RMII Ethernet at 10 Mbit/s, full duplex, and the management bus of the PHY: 28 words. The

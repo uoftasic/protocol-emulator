@@ -1,4 +1,4 @@
-/* Vector table and reset handler. Only SysTick is used as an interrupt. */
+/* Vector table and reset handler. SysTick and EXTI4 are the only interrupts. */
 #include <stdint.h>
 
 extern uint32_t _estack, _sidata, _sdata, _edata, _sbss, _ebss;
@@ -25,12 +25,15 @@ void Default_Handler(void)
 }
 
 void SysTick_Handler(void) __attribute__((weak, alias("Default_Handler")));
+void EXTI4_IRQHandler(void) __attribute__((weak, alias("Default_Handler")));
 
 __attribute__((section(".isr_vector"), used))
-const void *const vectors[16] = {
+const void *const vectors[16 + 11] = {
     &_estack,        (void *)Reset_Handler,
     (void *)Default_Handler, (void *)Default_Handler, (void *)Default_Handler,
     (void *)Default_Handler, (void *)Default_Handler, 0, 0, 0, 0,
     (void *)Default_Handler, (void *)Default_Handler, 0,
     (void *)Default_Handler, (void *)SysTick_Handler,
+    /* 0 to 9 are not enabled */
+    [16 + 10] = (void *)EXTI4_IRQHandler,
 };

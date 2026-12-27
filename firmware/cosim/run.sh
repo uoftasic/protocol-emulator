@@ -18,7 +18,7 @@ scenario() {    # name, bench (tb_*.v), Verilog parameter, then VAR=value settin
     local name=$1 bench=$2 param=$3
     shift 3
     local wrapper=
-    [ "$bench" = board ] && wrapper=$root/fpga/de1soc/de1soc_top.sv
+    [[ $bench = board || $bench = spi_master ]] && wrapper=$root/fpga/de1soc/de1soc_top.sv
     mkdir "$work/$name"
     iverilog -g2012 -s "tb_$bench" -P"tb_$bench.$param" -o "$work/$name/sim.vvp" \
         $sources $wrapper "$here/tb_$bench.v" > "$work/$name.log" 2>&1 || {
@@ -30,7 +30,7 @@ scenario() {    # name, bench (tb_*.v), Verilog parameter, then VAR=value settin
         >> "$work/$name.log" 2>&1
     local result=FAIL
     grep -q 'TESTS=1 PASS=1 FAIL=0' "$work/$name.log" && result=PASS
-    echo "$result $name: $(grep -oE '(SCLK /|BOARD |RMII |SPI slave ).*' "$work/$name.log" | tail -1)"
+    echo "$result $name: $(grep -oE '(SCLK /|BOARD |RMII |SPI (slave|master) ).*' "$work/$name.log" | tail -1)"
     [ $result = PASS ] || { grep -E 'Error|error|assert' "$work/$name.log" | tail -8; return 1; }
 }
 
@@ -58,6 +58,9 @@ run dly1_too_late cosim MISO_DELAY_NS=22 SCLK_SEL=0 MISO_DLY=1 SMS=1  BYTES=200 
 run board_spi_ltc2308 board ADC_AD7928=0 COMBO=spi AD7928=0
 run board_spi_ad7928  board ADC_AD7928=1 COMBO=spi AD7928=1
 run board_i2c         board ADC_AD7928=0 COMBO=i2c
+run board_i2c_400k    board I2C_FAST=1 COMBO=i2c FAST=1
+# The timing check of standard mode must notice the fast program
+run board_i2c_too_fast board I2C_FAST=0 COMBO=i2c FAST=1 EXPECT=fail
 # 10 Mbit/s Ethernet: MDIO, RMII TX and RMII RX programs against a PHY model
 run rmii_tx     rmii MISO_DELAY_NS=22 SCENARIO=tx
 run rmii_rx     rmii MISO_DELAY_NS=22 SCENARIO=rx
@@ -69,6 +72,12 @@ done
 run spi_slave_cs        spi_slave MISO_DELAY_NS=22 MODE=0 CS=1 HALF_PS=${HALF_PS:-119900}
 # At 5 MHz MISO comes too late
 run spi_slave_too_fast  spi_slave MISO_DELAY_NS=22 MODE=0 HALF_PS=100300 EXPECT=fail
+# SPI master with an external slave, on the wires of the FPGA wrapper
+for mode in 0 1 2 3; do
+    run spi_master_mode$mode spi_master SLAVE_DELAY_NS=40 MODE=$mode
+done
+run spi_master_div2     spi_master SLAVE_DELAY_NS=40 MODE=0 CLKDIV=2
+run spi_master_too_slow spi_master SLAVE_DELAY_NS=230 MODE=0 EXPECT=fail
 
 [ ${#pids[@]} -gt 0 ] || { echo "no scenario matches: $*"; exit 1; }
 failed=0

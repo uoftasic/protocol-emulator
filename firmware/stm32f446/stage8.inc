@@ -134,8 +134,10 @@ static bool slave_run(int prog, uint32_t mhz, uint8_t br, uint32_t ms)
 static void stage8(uint32_t ms)
 {
     print("== Stage 8a: SPI slave, wires\n");
-    if (!slave_wires())
+    if (!slave_wires()) {
+        spim_release();
         return;
+    }
     print("== Stage 8b: SPI slave, full duplex, %lu s per line\n", (unsigned long)(ms / 1000u));
     for (int prog = 0; prog <= SLAVE_CS; prog++) {
         if (!slave_run(prog, 180, 4, ms))       /* 2.81 MHz */
@@ -150,4 +152,5 @@ static void stage8(uint32_t ms)
         slave_run(0, mhz[i], 3, 1000);
         slave_run(SLAVE_CS, mhz[i], 3, 1000);
     }
+    spim_release();
 }

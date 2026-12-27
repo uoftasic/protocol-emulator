@@ -14,7 +14,9 @@ from cocotb.triggers import ClockCycles, Timer, ValueChange
 from test_cosim import lib, read_csr, uart_receive, uart_send, write_csr
 
 COMBO = os.environ.get("COMBO", "spi")
+FAST = int(os.environ.get("FAST", "0"))     # I2C at 400 kHz
 AD7928 = int(os.environ.get("AD7928", "0"))
+FAIL = os.environ.get("EXPECT") == "fail"   # the I2C timing check must find errors
 SCLK_SEL = 1
 UART_TX, UART_RX, SPI, I2C = 0, 1, 2, 3    # program numbers, also the core and SM numbers
 
@@ -114,7 +116,7 @@ async def i2c_traffic(dut, mcu):
     assert await i2c_read(mcu, 0x0A, 2) == values
     assert await i2c_transfer(mcu, [(1, 0x60, 0, 1)]) == [(0x60, 1)], "absent address must not be acknowledged"
     await Timer(20, "us")
-    assert int(dut.i2c_errors.value) == 0
+    assert (int(dut.i2c_errors.value) == 0) != FAIL, f"{int(dut.i2c_errors.value)} I2C timing errors"
     assert (int(dut.i2c_starts.value), int(dut.i2c_stops.value)) == (6, 4)
 
 
@@ -128,7 +130,7 @@ async def test_protocol_programs(dut):
     at = 0
     cores = [UART_TX, UART_RX, SPI if COMBO == "spi" else I2C]
     for core in cores:
-        at = lib.cs_load(core, core, at)
+        at = lib.cs_load(16 if core == I2C and FAST else core, core, at)
         assert at, "the programs do not fit"
     for i in range(lib.cs_num_writes()):
         w = lib.cs_write(i)
@@ -154,4 +156,5 @@ async def test_protocol_programs(dut):
     assert await read_csr(dut, 0x62) == 0, "LINK_HDR_ERR"
     assert lib.cs_bad() == 0 and sum(lib.cs_nacks(s) for s in range(4)) == 0
     dut._log.info(f"BOARD {COMBO}: {at} IMEM words, UART 30 bytes each way, "
-                  f"ADC frames {int(dut.adc_frames.value)}, I2C starts {int(dut.i2c_starts.value)}")
+                  f"ADC frames {int(dut.adc_frames.value)}, I2C starts {int(dut.i2c_starts.value)}"
+                  + (f", SCL {1e6 / float(dut.scl_min.value):.0f} kHz" if COMBO == "i2c" else ""))

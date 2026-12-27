@@ -15,7 +15,7 @@ PLL, so the UART stays at 115200 baud. An STM32 NUCLEO-F446ZE plays the MCU.
 | Control | Function |
 | ------- | -------- |
 | `KEY[0]` | Reset while pressed. The MCU can also reset the design (see below) |
-| `SW[5:0]` | PHY 0-5 inputs, ORed with the loopback and the SPI slave wires. Leave them down (0) |
+| `SW[5:0]` | PHY 0-5 inputs, ORed with the loopback and the SPI wires. Leave them down (0) |
 | `LEDR[7:0]` | `uo_out`: 0 UART TX, 1 SCLK_RX, 2 SCLK_TX, 3 MOSI, 7:4 PHY 6-9 |
 | `LEDR[8]` | On when the design is out of reset |
 | `LEDR[9]` | Blinks at about 1.5 Hz when the FPGA is configured and clocked |
@@ -38,15 +38,20 @@ functions from DS10693 table 11. Both boards use 3.3 V.
 | UART RX, `ui_in[0]` | MCU to FPGA | [30] | 35 | AF19 | CN9-6 (D53) | PD5, USART2_TX |
 | UART TX, `uo_out[0]` | FPGA to MCU | [31] | 36 | AG21 | CN9-4 (D52) | PD6, USART2_RX |
 | Reset, active low | MCU to FPGA | [32] | 37 | AF18 | CN9-8 (D54) | PD4, open drain |
-| SPI slave SCLK, PHY 3 | MCU to FPGA | [33] | 38 | AG20 | CN9-14 (D56) | PE2, SPI4_SCK |
-| SPI slave MOSI, PHY 4 | MCU to FPGA | [34] | 39 | AG18 | CN9-20 (D59) | PE6, SPI4_MOSI |
-| SPI slave MISO, PHY 9 | FPGA to MCU | [35] | 40 | AJ21 | CN9-18 (D58) | PE5, SPI4_MISO |
-| SPI slave CS_N, PHY 5 | MCU to FPGA | [25] | 28 | AD20 | CN9-16 (D57) | PE4 |
+| SPI SCLK, PHY 3 (or 6) | MCU to FPGA (or back) | [33] | 38 | AG20 | CN9-14 (D56) | PE2, SPI4_SCK |
+| SPI MOSI, PHY 4 (or 7) | MCU to FPGA (or back) | [34] | 39 | AG18 | CN9-20 (D59) | PE6, SPI4_MOSI |
+| SPI MISO, PHY 9 (or 12) | FPGA to MCU (or back) | [35] | 40 | AJ21 | CN9-18 (D58) | PE5, SPI4_MISO |
+| SPI CS_N, PHY 5 (or 8) | MCU to FPGA (or back) | [25] | 28 | AD20 | CN9-16 (D57) | PE4, SPI4_NSS |
 | GND | | | 30 | | CN7-8 | |
 | GND | | | 12 | | CN8-11 | |
 | GND | | GPIO_1 | JP2 pin 30 | | CN9-12 | |
 
-The four SPI slave wires are only for stage 8, where the MCU is the external master of a core.
+The four SPI wires are only for stages 8 and 9. In stage 8 the MCU is the external master of a core.
+In stage 9 a core is the master and the MCU the slave: **PHY 15 high turns the four wires around**,
+to the values in brackets. PHY 15 is low after reset. The MCU releases the wires before it sets
+PHY 15, and resets the design before it drives them again, so the two never drive the same wire.
+PHY 12 then reads the wire instead of the ADC.
+
 The Nucleo does not print the pin numbers of CN9. With the ST-LINK USB connector up, the even
 pins are the right column, so CN9-14 to 20 are the four holes below the ground wire at CN9-12.
 
@@ -67,6 +72,7 @@ Core programs can reach real devices without extra wires. Pins are from the user
 | 6, 7, 8, 12 | ADC SCLK, DIN, CONVST (CS_N), DOUT | AK2, AK4, AJ4, AK3 |
 | 10, 11 | I2C SDA, SCL (ADV7180 at 0x40, WM8731 at 0x34) | K12, J12 |
 | 13, 14 | UART TX and RX, on the wires to the MCU | AG21, AF19 |
+| 15 | Direction of the four SPI wires, see above | |
 | 0, 1, 2 | Read PHY 6, 7, 8 back: RMII loopback. Needs `SW[2:0]` down | |
 
 The user manual names the ADC AD7928, the schematic LTC2308. The board used here has an LTC2308.
@@ -90,7 +96,7 @@ Quartus 18.1 rejects a few constructs in `gpio_mapping_table.sv`, `pem_core_arra
 and `uart-controller.sv`. `create_project.tcl` rewrites them in the copy it compiles,
 `build/rtl`, and stops if a rewrite no longer matches the source. `src/` is not changed.
 
-Result at 50 MHz: 3,498 ALMs (11 %), worst setup slack +1.727 ns (slow model, 85 C).
+Result at 50 MHz: 3,531 ALMs (11 %), worst setup slack +0.925 ns (slow model, 85 C).
 
 `uart-controller.sv` samples its RX input without a synchronizer. The wrapper adds one, so
 this prototype does not exercise that path as the ASIC will have it.

@@ -38,7 +38,8 @@ setting that must fail (`miso_dly` 1 with a 22 ns MCU delay). The `board_*` scen
 protocol programs inside the FPGA wrapper, with models of the ADC and of an I2C device that
 check bus timing. The `rmii_*` scenarios run the Ethernet programs against a PHY model.
 The `spi_slave_*`
-scenarios clock the chip from an external SPI master. `run.sh board` runs only one group. The co-simulation does not cover `board.c`
+scenarios clock the chip from an external SPI master, and in the `spi_master_*` scenarios the chip
+clocks an external slave that checks bus timing. `run.sh board` runs only one group. The co-simulation does not cover `board.c`
 and `main.c`: SPI, DMA and pin setup are only tested on the boards.
 
 ## Build, program, run
@@ -50,7 +51,7 @@ cd firmware/stm32f446
 ./get_cmsis.ps1     # once: downloads the CMSIS headers into cmsis/
 gmake               # build/firmware.bin
 ./flash.ps1         # copies the image to the ST-LINK drive, no driver needed
-./run.ps1 a         # stages 2 to 8; also 2 ... 8, b (throughput), l (60 s soak), e (3 min Ethernet), s (SPI slave), r
+./run.ps1 a         # stages 2 to 9; also 2 ... 9, b (throughput), l (60 s soak), e (3 min Ethernet), s (SPI slave), m (SPI master), r
 ```
 
 ## How the link is driven
@@ -71,12 +72,45 @@ The cores share 32 instruction words, so only some programs fit at once:
 
 | Set | Cores | Words | Peers on the boards |
 | --- | ----- | ----- | ------------------- |
-| UART TX, UART RX, SPI master | 0, 1, 2 | 20 | USART2 of the STM32; LTC2308 ADC on the DE1-SoC |
+| UART TX, UART RX, SPI master for the ADC | 0, 1, 2 | 20 | USART2 of the STM32; LTC2308 ADC on the DE1-SoC |
 | UART TX, UART RX, I2C master | 0, 1, 3 | 31 | USART2 of the STM32; ADV7180 and WM8731 on the DE1-SoC |
 | RMII TX, RMII RX, MDIO | 0, 1, 2 | 28 | RMII loopback in the FPGA; no Ethernet PHY yet |
 
-UART runs at 115200 baud, SPI at 3.1 MHz (mode 0, 16-bit frames), I2C at 95 kHz. SDA is open
-drain, SCL is push-pull, so a device that stretches the clock is not supported.
+UART runs at 115200 baud and the SPI master for the ADC at 3.1 MHz (mode 0, 16-bit frames).
+
+## I2C master
+
+The same 19 words run at 95 kHz (`pem_prog_i2c`) and at 397 kHz (`pem_prog_i2c_400k`). Only the
+clock divider differs. SDA is open drain, SCL is push-pull, so a device that stretches the clock is
+not supported.
+
+| 400 kHz program | Value | Fast mode limit |
+| --------------- | ----- | --------------- |
+| SCL period | 2.52 us | 2.5 us or more |
+| SCL low | 1.56 us | 1.3 us or more |
+| SCL high | 0.96 us | 0.6 us or more |
+
+The device model in the simulation checks these and the START, STOP, bus free and data set-up
+times. The values are at the chip: the rise time of SDA on the boards was not measured.
+**The WM8731 data sheet (Rev 3.4) gives SCLK low 600 ns and high 1.3 us, the reverse of the I2C
+limits.** This looks like a mistake in the data sheet. Taken literally, 0.96 us high is too short.
+The WM8731 on the board acknowledged every one of 1,000 address bytes at 397 kHz.
+
+## SPI master
+
+`pem_prog_spi_master[mode]` (10 words) covers modes 0 to 3, MSB first, full duplex, with CS_N low
+for a whole frame of 1 to 256 bytes. The first link byte of a frame is its length minus 1. SCLK is
+4.17 MHz divided by the clock divider of the core.
+
+| Test | Result |
+| ---- | ------ |
+| Simulation, each mode at 4.17 MHz, mode 0 at 2.08 MHz, slave with 40 ns delay | All frames right, no timing error; MOSI set-up 40 ns or more, hold 120 ns or more |
+| Simulation, slave with 230 ns delay | MISO wrong, as it must be |
+| Boards, each mode at 4.17 and 2.08 MHz, SPI4 of the STM32 as slave (`run.ps1 m`) | 17,891,752 bytes each way in 550,506 frames of 1 to 64 bytes, no error |
+
+- The board test checks data and frame ends, not edge timing. That each mode uses the right edges
+  is shown by the simulation.
+- By design SCLK pauses with CS_N low when the MCU is late with a byte. No test forces this.
 
 ## SPI slave
 
@@ -154,8 +188,9 @@ room temperature. In stage 5 and the soak every byte is echoed by the cores and 
 | Stage 5: injected gaps, /4, four SMs | 650 gaps, 650 NACKs, all bytes intact |
 | Stage 6: UART both ways, during all of the below | About 70,000 bytes each way, no error |
 | Stage 6: SPI to the LTC2308 | 52,664 frames, none missing, the 4 bits after each result always 0 |
-| Stage 6: I2C to the ADV7180 | IDENT 0x1C; 3,749 register write and read-back rounds, no error |
-| Stage 6: I2C addressing | WM8731 acknowledges, absent address 0x60 does not |
+| Stage 6: I2C to the ADV7180, 95 kHz | IDENT 0x1C; 3,742 register write and read-back rounds in 3 s, no error |
+| Stage 6: the same at 397 kHz | IDENT 0x1C; 11,045 rounds in 3 s, no error |
+| Stage 6: I2C addressing, both speeds | WM8731 acknowledges 1,000 of 1,000 times, absent address 0x60 does not |
 | Soak: /4, `miso_dly` 3, four SMs, 60 s | 52,381,376 bytes, 873 kB/s, no error, NACK or watchdog resend |
 
 The analog readings of the ADC are not verified: its inputs are open. That needs a known

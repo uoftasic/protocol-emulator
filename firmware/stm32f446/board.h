@@ -64,6 +64,19 @@ void spim_start(uint8_t mode, uint8_t br);
 void spim_select(bool on);
 void spim_transfer(const uint8_t *tx, uint8_t *rx, uint32_t len);   /* returns at once */
 bool spim_busy(void);
+/* Release the four wires: inputs with pull-ups. Do this before the chip drives them. */
+void spim_release(void);
+
+/* SPI4 as the slave of an SPI master program, same pins, hardware NSS. Received bytes go to a ring.
+ * Transmitted bytes repeat tx[0..len-1]. */
+#define SPIS_RING_SIZE  2048u
+extern volatile uint8_t spis_ring[SPIS_RING_SIZE];
+void spis_start(uint8_t mode, const uint8_t *tx, uint32_t len);
+uint32_t spis_index(void);
+/* The number of frames so far, and the ring index at the end of frame n (the last 64 are kept) */
+uint32_t spis_frames(void);
+uint32_t spis_frame_end(uint32_t n);
+
 /* Wire test: drive the three outputs as plain GPIOs (bit 0 SCK, 1 MOSI, 2 CS_N), read MISO */
 void spim_wires(uint32_t levels);
 bool spim_miso(void);
