@@ -183,6 +183,17 @@ module tb_board;
         end
     end
     always @(i2c_starts) i2c_started = 1'b0;
+
+    // Clock stretching: after a falling edge the device holds SCL for 0 to 6 us
+    reg     stretch = 1'b0, scl_pull = 1'b0;
+    integer stretched = 0, hold = 0;
+    assign scl = scl_pull ? 1'b0 : 1'bz;
+    always @(negedge scl) if (stretch && !scl_pull) begin
+        hold = (hold * 13 + 1777) % 6007;
+        #50 scl_pull = 1'b1;
+        #(hold) if (dut.uio_oe[1] == 1'b0) stretched = stretched + 1;
+        scl_pull = 1'b0;
+    end
 endmodule
 
 `default_nettype wire

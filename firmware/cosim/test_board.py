@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Protocol programs (firmware/common/pem_programs.c) on the chip RTL inside the FPGA wrapper.
 
-Three cores run at once: UART TX and UART RX, plus the SPI or the I2C master (COMBO = spi or
-i2c). The peers are the models in tb_board.v and the UART functions here.
+Three cores run at once: UART TX and UART RX, plus the SPI or the I2C master (COMBO = spi, i2c, or
+i2c_od for the one that allows clock stretching). The peers are the models in tb_board.v and the
+UART functions here. COMBO = uart tests the UART programs at another BAUD.
 """
 
 import ctypes
 import os
 
 import cocotb
-from cocotb.triggers import ClockCycles, Timer, ValueChange
+from cocotb.triggers import ClockCycles, FallingEdge, Timer, ValueChange, with_timeout
 
 from test_cosim import lib, read_csr, uart_receive, uart_send, write_csr
 
@@ -17,10 +18,14 @@ COMBO = os.environ.get("COMBO", "spi")
 FAST = int(os.environ.get("FAST", "0"))     # I2C at 400 kHz
 AD7928 = int(os.environ.get("AD7928", "0"))
 FAIL = os.environ.get("EXPECT") == "fail"   # the I2C timing check must find errors
-SCLK_SEL = 1
+STRETCH = int(os.environ.get("STRETCH", "0"))
+BAUD = int(os.environ.get("BAUD", "115200"))
+SKEW = float(os.environ.get("SKEW", "0"))   # percent, baud rate error of the peer
+OD = COMBO == "i2c_od"
+SCLK_SEL = 0 if COMBO == "uart" else 1
 UART_TX, UART_RX, SPI, I2C = 0, 1, 2, 3    # program numbers, also the core and SM numbers
 
-for name in ("load", "num_writes", "write", "i2c_unit", "rx_byte_at"):
+for name in ("load", "num_writes", "write", "i2c_unit", "rx_byte_at", "load_div", "uart_clkdiv", "i2c_od_unit", "i2c_od_result"):
     getattr(lib, f"cs_{name}").restype = ctypes.c_uint32
 
 
@@ -90,7 +95,30 @@ async def spi_traffic(dut, mcu, frames):
     assert int(dut.adc_errors.value) == 0 and int(dut.adc_frames.value) >= frames
 
 
+async def i2c_od_transfer(mcu, units):
+    """The same with one link byte per SCL pulse."""
+    starts, busy = [], False
+    for start, data, drive_ack, stop in units:
+        starts.append((2 if busy else 1) if start else 0)
+        buf = ctypes.create_string_buffer(13)
+        n = lib.cs_i2c_od_unit(buf, starts[-1], data, drive_ack, stop)
+        mcu.queues[I2C] += buf.raw[:n]
+        busy = not stop
+    count = sum(9 + 2 * bool(s) + 2 * u[3] for s, u in zip(starts, units))
+    raw = await mcu.receive(I2C, count)
+    assert len(raw) == count, "I2C program stalled"
+    result = []
+    for start, unit in zip(starts, units):
+        n = 9 + 2 * bool(start) + 2 * unit[3]
+        v = lib.cs_i2c_od_result(bytes(raw[:n]), start)
+        result.append((v >> 8, v & 1))
+        raw = raw[n:]
+    return result
+
+
 async def i2c_transfer(mcu, units):
+    if OD:
+        return await i2c_od_transfer(mcu, units)
     for unit in units:
         word = lib.cs_i2c_unit(*unit)
         mcu.queues[I2C] += [word >> 8, word & 0xFF]
@@ -120,6 +148,47 @@ async def i2c_traffic(dut, mcu):
     assert (int(dut.i2c_starts.value), int(dut.i2c_stops.value)) == (6, 4)
 
 
+async def wire_send(dut, data, bit_ps):
+    for value in data:
+        for bit in [0] + [(value >> i) & 1 for i in range(8)] + [1]:
+            dut.uart_rx.value = bit
+            await Timer(bit_ps, "ps")
+
+
+async def wire_receive(dut, count, bit_ps):
+    """Samples in the middle of each bit. Returns the bytes and the number of missing stop bits."""
+    data, bad = [], 0
+    for _ in range(count):
+        await FallingEdge(dut.uart_tx)
+        await Timer(bit_ps // 2, "ps")
+        bits = []
+        for _ in range(9):
+            await Timer(bit_ps, "ps")
+            bits.append(int(dut.uart_tx.value))
+        data.append(sum(b << i for i, b in enumerate(bits[:8])))
+        bad += bits[8] != 1
+    return data, bad
+
+
+async def uart_only(dut, mcu):
+    """Every byte value both ways at once, back to back. PHY 17 keeps the programmer out."""
+    count = 256 if BAUD > 100000 else 40
+    mcu.queues[3].append(0x80)
+    await Timer(50, "us")
+    bit_ps = round(1e12 / (BAUD * (1 + SKEW / 100)))
+    data = [(i * 101 + 0x55) & 0xFF for i in range(count)]
+    receiver = cocotb.start_soon(wire_receive(dut, count, bit_ps))
+    mcu.queues[UART_TX] += data
+    await wire_send(dut, data[::-1], bit_ps)
+    got = await mcu.receive(UART_RX, count, 20000)
+    down, bad = await with_timeout(receiver, 100, "ms")
+    clean = (got, down, bad) == (data[::-1], data, 0)
+    assert clean != FAIL, f"UART errors: RX {got[:8]} TX {down[:8]} stop {bad}"
+    mcu.queues[3].append(0)
+    await Timer(50, "us")
+    return count
+
+
 @cocotb.test()
 async def test_protocol_programs(dut):
     lib.cs_init()
@@ -130,7 +199,11 @@ async def test_protocol_programs(dut):
     at = 0
     cores = [UART_TX, UART_RX, SPI if COMBO == "spi" else I2C]
     for core in cores:
-        at = lib.cs_load(16 if core == I2C and FAST else core, core, at)
+        if core == I2C:
+            number, div = {"uart": (18, 0), "i2c_od": (17, 0x10 if FAST else 0x40)}.get(COMBO, (16 if FAST else 3, 0))
+        else:
+            number, div = core, lib.cs_uart_clkdiv(BAUD) if core < 2 and COMBO == "uart" else 0
+        at = lib.cs_load_div(number, core, at, div)
         assert at, "the programs do not fit"
     for i in range(lib.cs_num_writes()):
         w = lib.cs_write(i)
@@ -143,18 +216,27 @@ async def test_protocol_programs(dut):
     for core in cores:
         await write_csr(dut, 0x20 + 0x10 * core, 0x0002)
     # The UART RX program also hears the programmer's traffic: drop that
-    await Timer(300, "us")
+    await Timer(max(300, 30_000_000 // BAUD), "us")
     mcu.taken[UART_RX] = lib.cs_rx_len(UART_RX)
 
-    uart = cocotb.start_soon(uart_traffic(dut, mcu, 30))
-    if COMBO == "spi":
+    count = 30
+    if COMBO == "uart":
+        count = await uart_only(dut, mcu)
+    else:
+        uart = cocotb.start_soon(uart_traffic(dut, mcu, count))
+    if COMBO == "uart":
+        pass
+    elif COMBO == "spi":
         await spi_traffic(dut, mcu, 40)
     else:
+        dut.stretch.value = STRETCH
         await i2c_traffic(dut, mcu)
-    await uart
+        assert not STRETCH or int(dut.stretched.value) > 50, "SCL was not held"
+    if COMBO != "uart":
+        await uart
 
     assert await read_csr(dut, 0x62) == 0, "LINK_HDR_ERR"
     assert lib.cs_bad() == 0 and sum(lib.cs_nacks(s) for s in range(4)) == 0
-    dut._log.info(f"BOARD {COMBO}: {at} IMEM words, UART 30 bytes each way, "
+    dut._log.info(f"BOARD {COMBO}: {at} IMEM words, UART {count} bytes each way at {BAUD}{SKEW:+.1f}%, "
                   f"ADC frames {int(dut.adc_frames.value)}, I2C starts {int(dut.i2c_starts.value)}"
-                  + (f", SCL {1e6 / float(dut.scl_min.value):.0f} kHz" if COMBO == "i2c" else ""))
+                  + (f", SCL {1e6 / float(dut.scl_min.value):.0f} kHz, held {int(dut.stretched.value)} times" if "i2c" in COMBO else ""))

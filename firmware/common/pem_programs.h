@@ -38,7 +38,9 @@ typedef void (*pem_write_fn)(uint8_t addr, uint16_t value);
 uint8_t pem_program_load(const pem_program_t *p, uint8_t core, uint8_t at,
                          pem_write_fn write_imem, pem_write_fn write_csr);
 
-/* UART 115200 8N1. Link bytes are the UART bytes. */
+/* UART 115200 8N1. Link bytes are the UART bytes. Another rate, up to 3.125 Mbaud, needs only
+ * another .clkdiv. */
+#define PEM_UART_CLKDIV(baud) ((uint16_t)((50000000u + (baud) / 2u) / (baud)))
 extern const pem_program_t pem_prog_uart_tx;    /* PHY 13 */
 extern const pem_program_t pem_prog_uart_rx;    /* PHY 14 */
 
@@ -66,6 +68,47 @@ extern const pem_program_t pem_prog_spi_slave_cs;
 extern const pem_program_t pem_prog_i2c;
 extern const pem_program_t pem_prog_i2c_400k;   /* 397 kHz, otherwise the same */
 void pem_i2c_unit(uint8_t out[2], bool start, uint8_t data, bool drive_ack, bool stop);
+
+/* I2C master, SDA and SCL open drain: slaves may stretch the clock. PHY 10 SDA, 11 SCL. 400 kHz
+ * divided by .clkdiv (0x0040 for 100 kHz). One link byte per SCL pulse each way, so the MCU makes
+ * the START, the bits and the STOP. The program has no part in that and takes only 7 words. */
+extern const pem_program_t pem_prog_i2c_od;
+#define PEM_I2C_OD_MAX 13u              /* link bytes of one unit */
+typedef enum { PEM_I2C_NO_START, PEM_I2C_START, PEM_I2C_REPEATED_START } pem_i2c_start_t;
+/* Link bytes for one byte plus acknowledge. PEM_I2C_START is for an idle bus. Returns their
+ * number; as many come back. */
+uint32_t pem_i2c_od_unit(uint8_t *out, pem_i2c_start_t start, uint8_t data, bool drive_ack, bool stop);
+/* The byte on the bus and the ACK, from the bytes that came back. */
+void pem_i2c_od_result(const uint8_t *in, pem_i2c_start_t start, uint8_t *data, bool *acked);
+
+/* A core as output port: each link byte sets VIO0 to 7. Only VIO7 is mapped here, to PHY 17. */
+extern const pem_program_t pem_prog_pins_out;
+
+/* I2C slave at up to 400 kHz with clock stretching. PHY 10 SDA, PHY 11 SCL. It needs all 32
+ * words, so no other program can run. Only transfers to its address are touched. For each byte
+ * of these the chip sends one link record and holds SCL low until two bytes come back:
+ *   address byte   1 byte:  the read/write bit
+ *   data byte      2 bytes: the byte on the bus, 0
+ * The record length tells them apart, so LINK_TX_CFG must have tx_batch >= 2 and tx_age >= 1
+ * (the reset values do). A STOP is not reported. */
+extern const pem_program_t pem_prog_i2c_slave;
+/* address: 7 bits, 0x08 to 0x77 */
+void pem_i2c_slave_load(uint8_t core, uint8_t address, pem_write_fn write_imem, pem_write_fn write_csr);
+
+/* The device behind the slave. start() and write() return false for no ACK. A byte is fetched
+ * while the byte before is still being acknowledged, so read() is called once more than the
+ * master reads. unread() (may be NULL) takes that call back, at the next START. */
+typedef struct {
+    void *ctx;
+    bool (*start)(void *ctx, bool read);
+    bool (*write)(void *ctx, uint8_t byte);
+    uint8_t (*read)(void *ctx);
+    void (*unread)(void *ctx);
+    bool reading;               /* set to false at the start */
+} pem_i2c_slave_t;
+
+/* Handle one link record of the slave. Send the two bytes in out to the same SM. */
+void pem_i2c_slave_record(pem_i2c_slave_t *s, const uint8_t *data, uint8_t len, uint8_t out[2]);
 
 /* RMII Ethernet at 10 Mbit/s, full duplex, and the management bus of the PHY: 28 words. The
  * chip clock must be the 50 MHz REF_CLK of the PHY. Link bytes are made and read by pem_eth.c. */

@@ -14,9 +14,16 @@
 #define MOV(dst, src, d)    OP(5, d, (dst) << 5 | (src))
 #define SET(dst, v, d)      OP(7, d, (dst) << 5 | (v))
 
-enum { ALWAYS = 0, X_ZERO = 1, X_DEC = 2, Y_ZERO = 3, Y_DEC = 4, PIN = 6 };             /* JMP conditions */
+enum { ALWAYS = 0, X_ZERO = 1, X_DEC = 2, Y_ZERO = 3, Y_DEC = 4, X_NE_Y = 5, PIN = 6,
+       OSR_LEFT = 7 };                                              /* JMP conditions */
 enum { PINS = 0, X = 1, Y = 2, NUL = 3, PINDIRS = 4, IN_BASE = 5 }; /* operands */
 #define ISR 5                                                       /* MOV destination */
+#define OSR 6                                                       /* MOV destination */
+#define TO_PC 4                                                     /* MOV destination */
+#define TO_ISR 6                                                    /* OUT destination */
+#define FROM_ISR 6                                                  /* MOV source */
+#define NOT(src) (1 << 3 | (src))                                   /* MOV source, inverted */
+#define PUSH_FULL(d)        OP(4, d, 0x60)                          /* only with 8 bits in the ISR */
 #define SIDE1(level, delay) ((level) << 4 | (delay))                /* one side-set pin */
 
 /* ---- UART: 8 cycles of 16 divided clocks per bit, so 434 / 16 = 27.125 clocks ---- */
@@ -39,15 +46,15 @@ const pem_program_t pem_prog_uart_tx = {
 
 static const uint16_t uart_rx_words[] = {
     WAIT_PIN(0, 0, 0),      /* 0: start edge */
-    SET(X, 7, 10),          /*    1.5 bits to the middle of bit 0 */
-    IN(PINS, 1, 6),         /* 2: */
+    SET(X, 7, 4),           /*    1.5 bits to the middle of bit 0 */
+    MOV(Y, Y, 5),           /* 2: the delay is before the sample, so that the next start edge is */
+    IN(PINS, 1, 0),         /*    not missed when the bytes come back to back from a faster peer */
     JMP(X_DEC, 2, 0),
     WAIT_PIN(1, 0, 0),      /*    stop bit */
-    PUSH(0),
 };
 
 const pem_program_t pem_prog_uart_rx = {
-    .name = "UART RX", .words = uart_rx_words, .len = 6, .shift_ctrl = 0x2,
+    .name = "UART RX", .words = uart_rx_words, .len = 6, .shift_ctrl = 0xA,
     .clkdiv = UART_CLKDIV,
     .num_pins = 1, .pins = {{14, 0}},
 };
@@ -186,6 +193,136 @@ void pem_i2c_unit(uint8_t out[2], bool start, uint8_t data, bool drive_ack, bool
                             (drive_ack ? 0x40u : 0u) | (stop ? 0x20u : 0u));
     out[0] = (uint8_t)(v >> 8);
     out[1] = (uint8_t)v;
+}
+
+/* ---- I2C master with clock stretching: VIO0 SDA, VIO1 SCL, both open drain through PINDIRS. ----
+ * One link byte per SCL pulse: four times two bits, SCL low and SDA low. SCL must be released in
+ * the second. One cycle is 40 ns at 400 kHz: SCL is low for 34 cycles, high for about 29. */
+static const uint16_t i2c_od_words[] = {
+    OUT(PINDIRS, 2, 24),        /* 0: SDA changes, SCL still low */
+    OUT(PINDIRS, 2, 0),         /*    release SCL */
+    WAIT_PIN(1, 1, 13),         /*    a slave may hold it */
+    OUT(PINDIRS, 2, 12),        /*    START or STOP can change SDA here */
+    IN(PINS, 1, 0),
+    OUT(PINDIRS, 2, 7),         /*    SCL low */
+    PUSH(0),
+};
+
+const pem_program_t pem_prog_i2c_od = {
+    .name = "I2C master with stretching", .words = i2c_od_words, .len = 7, .shift_ctrl = 0x4,
+    .clkdiv = 0x0010, .pin_out = 0, .pin_dir = 0,
+    .num_pins = 2, .pins = {{10, 0}, {11, 1}},
+};
+
+uint32_t pem_i2c_od_unit(uint8_t *out, pem_i2c_start_t start, uint8_t data, bool drive_ack, bool stop)
+{
+    uint32_t n = 0;
+    if (start != PEM_I2C_NO_START) {
+        out[n++] = start == PEM_I2C_REPEATED_START ? 0x80 : 0x00;   /* both high */
+        out[n++] = 0x57;                                            /* SDA low, then SCL low */
+    }
+    for (uint32_t bits = (uint32_t)data << 1 | !drive_ack, i = 0; i < 9; i++)
+        out[n++] = bits >> (8 - i) & 1u ? 0x82 : 0xD7;
+    if (stop) {
+        out[n++] = 0xD5;                                            /* SDA low, SCL high */
+        out[n++] = 0x00;                                            /* SDA high */
+    }
+    return n;
+}
+
+void pem_i2c_od_result(const uint8_t *in, pem_i2c_start_t start, uint8_t *data, bool *acked)
+{
+    uint32_t v = 0;
+    in += start != PEM_I2C_NO_START ? 2 : 0;
+    for (int i = 0; i < 9; i++)
+        v = v << 1 | (in[i] & 1u);
+    *data = (uint8_t)(v >> 1);
+    *acked = !(v & 1u);
+}
+
+/* ---- Output pins VIO0 to 7, set by each link byte ---- */
+static const uint16_t pins_out_words[] = {OUT(PINS, 8, 0)};
+
+const pem_program_t pem_prog_pins_out = {
+    .name = "output pins", .words = pins_out_words, .len = 1, .shift_ctrl = 0x4, .clkdiv = 0x0010,
+    .pin_out = 0, .pin_dir = 0x80, .num_pins = 1, .pins = {{17, 7}},
+};
+
+/* ---- I2C slave: VIO0 SDA, VIO1 SCL, both open drain through PINDIRS. ----
+ * Y is the 7-bit address. X tells what the bits on the bus are:
+ *   X = 0        not for this slave: only look for a START
+ *   X = Y        address byte
+ *   X = 1        data byte
+ * While SCL is high the core jumps to the address given by the two pins, over and over, so it
+ * leaves the loop when SCL falls and also when SDA moves, which is a START or a STOP. Words 0 to
+ * 3 are for SDA high at the start of the pulse, words 28 to 31, with inverted pins, for SDA low.
+ * This is why the program has fixed addresses. After each byte for this slave SCL is held low
+ * until the link has brought the answer. */
+#define SDA_LOW     1       /* PINDIRS bits */
+#define HOLD_SCL    2
+static const uint16_t i2c_slave_words[] = {
+    JMP(ALWAYS, 30, 0),         /* 0: SCL fell */
+    JMP(ALWAYS, 30, 0),
+    JMP(ALWAYS, 21, 0),         /* 2: SDA fell while SCL is high: START */
+    MOV(TO_PC, PINS, 0),        /* 3: SCL and SDA high */
+    JMP(OSR_LEFT, 19, 0),       /* 4: SCL is low, and this was a bit for us: next bit of the byte */
+    JMP(X_NE_Y, 10, 0),
+    MOV(OSR, FROM_ISR, 0),      /*    address byte: compare 7 bits */
+    OUT(X, 7, 0),
+    OUT(TO_ISR, 1, 0),          /*    keep the read/write bit */
+    JMP(X_NE_Y, 25, 0),
+    SET(PINDIRS, HOLD_SCL, 0),  /* 10: end of a byte for us */
+    PUSH_FULL(0),               /*    a data byte is two link bytes, an address one */
+    PUSH(0),
+    SET(X, 1, 0),
+    OUT(PINDIRS, 4, 6),         /*    ACK level with SCL still low, 280 ns */
+    OUT(PINDIRS, 4, 0),         /*    release SCL */
+    WAIT_PIN(1, 1, 0),
+    JMP(PIN, 24, 0),            /*    not acknowledged, by either side */
+    WAIT_PIN(0, 1, 0),
+    OUT(PINDIRS, 1, 0),         /* 19: next data bit; 0 bits release SDA for a byte we receive */
+    JMP(ALWAYS, 26, 0),
+    MOV(X, Y, 0),               /* 21: START: 8 address bits follow */
+    MOV(OSR, NUL, 0),
+    JMP(ALWAYS, 3, 0),
+    OUT(NUL, 8, 0),             /* 24: drop the byte that was ready to follow */
+    SET(X, 0, 0),               /* 25: */
+    WAIT_PIN(1, 1, 0),          /* 26: one bit */
+    IN(PINS, 1, 0),
+    JMP(PIN, 3, 0),             /* 28: also SDA rose while SCL is high: STOP */
+    MOV(TO_PC, NOT(PINS), 0),   /* 29: SCL high, SDA low */
+    JMP(X_ZERO, 26, 0),         /* 30: SCL fell */
+    JMP(X_ZERO, 26, 0),         /*    then to 4 */
+};
+
+const pem_program_t pem_prog_i2c_slave = {
+    .name = "I2C slave", .words = i2c_slave_words, .len = 32, .wrap_to = 4, .shift_ctrl = 0x4,
+    .clkdiv = 0x0010, .pin_out = 0, .pin_dir = 0,
+    .num_pins = 2, .pins = {{10, 0}, {11, 1}},
+};
+
+void pem_i2c_slave_load(uint8_t core, uint8_t address, pem_write_fn write_imem, pem_write_fn write_csr)
+{
+    pem_program_load(&pem_prog_i2c_slave, core, 0, write_imem, write_csr);
+    write_csr((uint8_t)(PEM_CSR_CORE_SM_CTRL(core) + PEM_CORE_Y), address);
+}
+
+void pem_i2c_slave_record(pem_i2c_slave_t *s, const uint8_t *data, uint8_t len, uint8_t out[2])
+{
+    bool ack = true;
+    if (len == 1) {                     /* address byte: the read/write bit */
+        if (s->reading && s->unread)
+            s->unread(s->ctx);
+        s->reading = data[0] & 1u;
+        ack = s->start(s->ctx, s->reading);
+        s->reading &= ack;
+    } else if (!s->reading) {
+        ack = s->write(s->ctx, data[0]);
+    } else {
+        ack = false;                    /* the master acknowledges what it read */
+    }
+    out[0] = ack ? 0x31 : 0x20;
+    out[1] = s->reading ? (uint8_t)~s->read(s->ctx) : 0;
 }
 
 /* ---- RMII at 10 Mbit/s ----

@@ -46,11 +46,16 @@ functions from DS10693 table 11. Both boards use 3.3 V.
 | GND | | | 12 | | CN8-11 | |
 | GND | | GPIO_1 | JP2 pin 30 | | CN9-12 | |
 
-The four SPI wires are only for stages 8 and 9. In stage 8 the MCU is the external master of a core.
+The four SPI wires are for stages 8 to 10, and for clock stretching in stage 6. In stage 8 the MCU is the external master of a core.
 In stage 9 a core is the master and the MCU the slave: **PHY 15 high turns the four wires around**,
 to the values in brackets. PHY 15 is low after reset. The MCU releases the wires before it sets
 PHY 15, and resets the design before it drives them again, so the two never drive the same wire.
 PHY 12 then reads the wire instead of the ADC.
+
+**PHY 16 high connects the MCU to the on-board I2C bus over the same wires**: a low level on SCLK or
+MOSI pulls SCL or SDA low, and CS_N and MISO show the levels of SCL and SDA. The MCU can then be the
+master of an I2C slave program (stage 10), or stretch the clock of an I2C master program (stage 6).
+Before that, too, the MCU turns PE4 into an input.
 
 The Nucleo does not print the pin numbers of CN9. With the ST-LINK USB connector up, the even
 pins are the right column, so CN9-14 to 20 are the four holes below the ground wire at CN9-12.
@@ -72,12 +77,14 @@ Core programs can reach real devices without extra wires. Pins are from the user
 | 6, 7, 8, 12 | ADC SCLK, DIN, CONVST (CS_N), DOUT | AK2, AK4, AJ4, AK3 |
 | 10, 11 | I2C SDA, SCL (ADV7180 at 0x40, WM8731 at 0x34) | K12, J12 |
 | 13, 14 | UART TX and RX, on the wires to the MCU | AG21, AF19 |
-| 15 | Direction of the four SPI wires, see above | |
+| 15, 16 | Use of the four SPI wires, see above | |
+| 17 | High: the programmer does not hear its RX wire | |
 | 0, 1, 2 | Read PHY 6, 7, 8 back: RMII loopback. Needs `SW[2:0]` down | |
 
 The user manual names the ADC AD7928, the schematic LTC2308. The board used here has an LTC2308.
-PHY 13 shares its wire with the programmer's TX. The MCU must not send the bytes 0x01 to 0x03 to
-PHY 14 as data: the programmer hears them too and takes them as commands.
+PHY 13 shares its wire with the programmer's TX. While PHY 17 is low the MCU must not send the bytes
+0x01 to 0x03 to PHY 14 as data, or anything at another baud rate: the programmer hears it too and may
+take it as a command.
 
 ## Build and program
 
@@ -96,7 +103,7 @@ Quartus 18.1 rejects a few constructs in `gpio_mapping_table.sv`, `pem_core_arra
 and `uart-controller.sv`. `create_project.tcl` rewrites them in the copy it compiles,
 `build/rtl`, and stops if a rewrite no longer matches the source. `src/` is not changed.
 
-Result at 50 MHz: 3,531 ALMs (11 %), worst setup slack +0.925 ns (slow model, 85 C).
+Result at 50 MHz: 3,515 ALMs (11 %), worst setup slack +0.212 ns (slow model, 85 C).
 
 `uart-controller.sv` samples its RX input without a synchronizer. The wrapper adds one, so
 this prototype does not exercise that path as the ASIC will have it.

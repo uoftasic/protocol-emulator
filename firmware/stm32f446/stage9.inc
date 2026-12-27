@@ -1,6 +1,6 @@
 /* ---- Stage 9: a core as SPI master, with SPI4 of this MCU as the external slave. ----
  * Included by main.c. Uses the four wires of stage 8 the other way round: PHY 15 of the chip tells
- * the FPGA wrapper to drive them. Frames of 1 to 64 bytes, a test pattern in both directions. */
+ * the FPGA wrapper to drive them. Frames of 1 to 64 bytes, and every 16th of 193 to 256. A test pattern in both directions. */
 
 enum { SM_MASTER = 0, REPLY_LEN = 1009 };       /* the slave repeats a pattern of REPLY_LEN bytes */
 
@@ -23,7 +23,10 @@ static void ring_put(uint8_t sm, uint32_t *pos, const uint8_t *data, uint32_t le
     }
 }
 
-static uint32_t master_frame_len(uint32_t i) { return 1u + ((i + 1u) * 0x9E3779B1u >> 26); }
+static uint32_t master_frame_len(uint32_t i)
+{
+    return (i % 16 == 15 ? 193u : 1u) + ((i + 1u) * 0x9E3779B1u >> 26);
+}
 
 static bool master_run(uint8_t mode, uint8_t div, uint32_t ms)
 {
@@ -63,8 +66,8 @@ static bool master_run(uint8_t mode, uint8_t div, uint32_t ms)
             gap = now - last;
         last = now;
         eth_tx_update();
-        if (millis() - start < ms && (int32_t)(eth_tx.wr - eth_tx.rd) + 128 + (int32_t)ETH_GUARD <= (int32_t)MISO_RING_SIZE) {
-            uint8_t frame[65];
+        if (millis() - start < ms && (int32_t)(eth_tx.wr - eth_tx.rd) + 320 + (int32_t)ETH_GUARD <= (int32_t)MISO_RING_SIZE) {
+            uint8_t frame[257];
             uint32_t len = master_frame_len(frames++);
             frame[0] = (uint8_t)(len - 1u);
             for (uint32_t i = 0; i < len; i++)

@@ -70,7 +70,39 @@ static bool chan_transfer(uint8_t sm, const uint8_t *out, uint32_t out_len, uint
     return true;
 }
 
-static bool stage6_start(uint8_t core, const pem_program_t *third)
+/* PHY 16 high, from pin 6 of a core that stays halted: the MCU gets at the I2C bus */
+static void mcu_on_i2c_bus(uint8_t halted_core)
+{
+    i2cm_start();
+    write_csr((uint8_t)(PEM_CSR_CORE_SM_CTRL(halted_core) + PEM_CORE_PIN_OUT), 0x40);
+    write_csr((uint8_t)(PEM_CSR_CORE_SM_CTRL(halted_core) + PEM_CORE_PIN_DIR), 0x40);
+    write_csr(PEM_CSR_PHY_MAP(16), PEM_PHY_MAP_VALUE(halted_core, 6));
+}
+
+/* The MCU as a second device that stretches the clock: it catches a falling edge of SCL and holds
+ * SCL for up to 23 us */
+static uint32_t stretches;
+static void stretch_background(void)
+{
+    static uint32_t skip;
+    uart_background();
+    if (skip++ % 4)
+        return;
+    uint32_t start = cycles();
+    while (!(i2cm_levels() & 1u))
+        if (cycles() - start > 5u * (SYSCLK_HZ / 1000000u))
+            return;
+    while (i2cm_levels() & 1u)
+        if (cycles() - start > 5u * (SYSCLK_HZ / 1000000u))
+            return;
+    i2cm_drive(false, true);
+    for (start = cycles(); cycles() - start < pattern(6, stretches) * 16u;) {
+    }
+    i2cm_drive(true, true);
+    stretches++;
+}
+
+static bool stage6_start(uint8_t core, const pem_program_t *third, bool stretch)
 {
     chip_reset();
     uint8_t at = pem_program_load(&pem_prog_uart_tx, SM_UART_TX, 0, write_imem, write_csr);
@@ -83,6 +115,8 @@ static bool stage6_start(uint8_t core, const pem_program_t *third)
                "programs loaded, pins mapped", (uint32_t)gmt, 0))
         return false;
 
+    if (stretch)
+        mcu_on_i2c_bus(2);
     memset(chan, 0, sizeof chan);
     memset(&uart, 0, sizeof uart);
     link_start(1, 3);
@@ -97,7 +131,7 @@ static bool stage6_start(uint8_t core, const pem_program_t *third)
     }
     chan[SM_UART_RX].rd = chan[SM_UART_RX].wr;
     uart.on = true;
-    background = uart_background;
+    background = stretch ? stretch_background : uart_background;
     return true;
 }
 
@@ -107,6 +141,7 @@ static void stage6_finish(void)
     for (uint32_t start = millis(); millis() - start < 10;)
         link_poll();
     background = NULL;
+    spim_release();
     print("  %s UART link to wire: %lu bytes, %lu errors; wire to link: %lu bytes, %lu errors\n",
           uart.down_got == uart.down_queued && uart.up_got == uart.up_sent && !uart.down_err &&
                   !uart.up_err && uart.up_got > 1000 && uart.down_got > 1000
@@ -153,7 +188,7 @@ static int32_t ltc_mean(uint16_t command, bool bipolar, uint32_t *low_bits, uint
 
 static void stage6_spi(void)
 {
-    if (!stage6_start(SM_SPI, &pem_prog_spi_adc))
+    if (!stage6_start(SM_SPI, &pem_prog_spi_adc, false))
         return;
     /* The AD7928 puts the channel number in front of every result */
     int32_t v = 0;
@@ -201,17 +236,53 @@ static void stage6_spi(void)
     check(timeouts == 0, "missing frames", timeouts, 0);
     stage6_finish();
 }
+
 /* ---- I2C ---- */
 
 #define ADV7180_ADDR 0x40u
 #define WM8731_ADDR  0x34u
 
 static uint32_t i2c_timeouts, i2c_nacks;
+static bool i2c_od;             /* the program is pem_prog_i2c_od */
+
+/* The same transfer for pem_prog_i2c_od, one link byte per SCL pulse */
+static bool i2c_od_transfer(uint8_t addr, const uint8_t *wr, uint32_t len, uint8_t *rd, uint32_t read_len)
+{
+    uint8_t out[8 * PEM_I2C_OD_MAX], in[8 * PEM_I2C_OD_MAX], got;
+    uint32_t n = pem_i2c_od_unit(out, PEM_I2C_START, addr, false, len == 0 && read_len == 0);
+    for (uint32_t i = 0; i < len; i++)
+        n += pem_i2c_od_unit(out + n, PEM_I2C_NO_START, wr[i], false, i == len - 1 && read_len == 0);
+    if (read_len > 0)
+        n += pem_i2c_od_unit(out + n, PEM_I2C_REPEATED_START, addr | 1u, false, false);
+    for (uint32_t i = 0; i < read_len; i++)
+        n += pem_i2c_od_unit(out + n, PEM_I2C_NO_START, 0xFF, i < read_len - 1, i == read_len - 1);
+    if (!chan_transfer(SM_I2C, out, n, in, n)) {
+        i2c_timeouts++;
+        return false;
+    }
+    bool ack, acked = true;
+    const uint8_t *p = in;
+    for (uint32_t i = 0; i <= len; i++, p += i == 1 ? 11 : 9) {
+        pem_i2c_od_result(p, i == 0 ? PEM_I2C_START : PEM_I2C_NO_START, &got, &ack);
+        acked &= ack;
+    }
+    if (read_len > 0) {
+        pem_i2c_od_result(p, PEM_I2C_REPEATED_START, &got, &ack);
+        acked &= ack;
+        p += 11;
+    }
+    for (uint32_t i = 0; i < read_len; i++, p += 9)
+        pem_i2c_od_result(p, PEM_I2C_NO_START, &rd[i], &ack);
+    i2c_nacks += !acked;
+    return acked;
+}
 
 /* Write len bytes after a START; with read_len > 0, repeated START and read. The address
  * bytes are added here. Returns true if every byte was acknowledged. */
 static bool i2c_transfer(uint8_t addr, const uint8_t *wr, uint32_t len, uint8_t *rd, uint32_t read_len)
 {
+    if (i2c_od)
+        return i2c_od_transfer(addr, wr, len, rd, read_len);
     uint8_t out[2 * 12], in[2 * 12];
     uint32_t n = 0;
     pem_i2c_unit(&out[2 * n++], true, addr, false, len == 0 && read_len == 0);
@@ -237,9 +308,13 @@ static bool i2c_transfer(uint8_t addr, const uint8_t *wr, uint32_t len, uint8_t 
     return acked;
 }
 
-static void stage6_i2c(const pem_program_t *prog)
+static void stage6_i2c(const pem_program_t *prog, uint16_t clkdiv, bool stretch)
 {
-    if (!stage6_start(SM_I2C, prog))
+    pem_program_t p = *prog;
+    p.clkdiv = clkdiv;
+    i2c_od = prog == &pem_prog_i2c_od;
+    stretches = 0;
+    if (!stage6_start(SM_I2C, &p, stretch))
         return;
     const uint8_t ident_reg = 0x11, bright_reg = 0x0A;
     uint8_t ident = 0, saved = 0, back = 0;
@@ -265,6 +340,9 @@ static void stage6_i2c(const pem_program_t *prog)
         errors += back != wr[1];
     }
     print("  %lu write/read-back rounds\n", (unsigned long)rounds);
+    if (stretch)
+        print("  %s the MCU held SCL %lu times\n", stretches > 1000 ? "PASS" : (checks_failed++, "FAIL"),
+              (unsigned long)stretches);
     check(rounds > 100 && errors == 0, "register read-back errors", errors, 0);
     check(i2c_nacks == 0 && i2c_timeouts == 0, "missing ACKs and timeouts", i2c_nacks + i2c_timeouts, 0);
     const uint8_t restore[] = {bright_reg, saved};
@@ -272,4 +350,14 @@ static void stage6_i2c(const pem_program_t *prog)
     i2c_transfer(ADV7180_ADDR, &bright_reg, 1, &back, 1);
     check(back == saved, "register restored", back, saved);
     stage6_finish();
+}
+
+static void stage6(void)
+{
+    stage6_spi();
+    stage6_i2c(&pem_prog_i2c, pem_prog_i2c.clkdiv, false);
+    stage6_i2c(&pem_prog_i2c_400k, pem_prog_i2c_400k.clkdiv, false);
+    stage6_i2c(&pem_prog_i2c_od, 0x0040, false);
+    stage6_i2c(&pem_prog_i2c_od, 0x0010, false);
+    stage6_i2c(&pem_prog_i2c_od, 0x0010, true);
 }

@@ -77,6 +77,21 @@ uint32_t spis_index(void);
 uint32_t spis_frames(void);
 uint32_t spis_frame_end(uint32_t n);
 
+/* The I2C bus of the FPGA board over the same four wires (PHY 16 of the chip high): PE2 pulls SCL low
+ * and PE6 SDA, PE4 and PE5 read them. Levels: bit 0 SCL, bit 1 SDA. */
+void i2cm_start(void);              /* spim_release() ends it */
+void i2cm_drive(bool scl, bool sda);
+uint32_t i2cm_levels(void);
+
+/* UART to the chip at another rate, with DMA: chip_uart_getc() and chip_uart_putc() do not work
+ * until chip_uart_normal(). */
+#define UART_RING_SIZE  1024u
+extern volatile uint8_t uart_ring[UART_RING_SIZE];
+void chip_uart_fast(uint32_t brr);  /* baud = 45 MHz / brr, brr at least 16 */
+void chip_uart_normal(void);
+uint32_t chip_uart_index(void);     /* where the next received byte goes in uart_ring */
+bool chip_uart_send(const uint8_t *data, uint32_t len);     /* false while the last block is sent */
+
 /* Wire test: drive the three outputs as plain GPIOs (bit 0 SCK, 1 MOSI, 2 CS_N), read MISO */
 void spim_wires(uint32_t levels);
 bool spim_miso(void);

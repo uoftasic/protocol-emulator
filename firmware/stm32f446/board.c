@@ -14,7 +14,10 @@
  *   PE4  output         -> its CS_N                         <- AF5 SPI4_NSS, EXTI4
  *   PB0 green, PB7 blue, PB14 red LED
  *
- * DMA (RM0390 request mapping): SPI1_TX = DMA2 stream 3 channel 3,
+ *   PE2 -> SCL, PE6 -> SDA (low = pull low), PE4 <- SCL, PE5 <- SDA, for the I2C slave program
+ *
+ * DMA (RM0390 request mapping): USART2_RX and TX = DMA1 streams 5 and 6 channel 4,
+ * SPI1_TX = DMA2 stream 3 channel 3,
  * SPI3_RX = DMA1 stream 0 channel 0, SPI4_RX = DMA2 stream 0 channel 4, SPI4_TX = DMA2 stream 1
  * channel 4.
  */
@@ -352,6 +355,72 @@ void spim_release(void)
         if (pin != 3)
             pin_setup(GPIOE, pin, 0, 0, 0, false, true);
     SPI4->CR1 = 0;
+}
+
+/* ---- I2C bus over the same wires ---- */
+
+void i2cm_start(void)
+{
+    spim_release();
+    i2cm_drive(true, true);
+    pin_setup(GPIOE, 2, 1, 0, 1, false, false);
+    pin_setup(GPIOE, 6, 1, 0, 1, false, false);
+}
+
+void i2cm_drive(bool scl, bool sda)
+{
+    GPIOE->BSRR = (scl ? 1u << 2 : 1u << 18) | (sda ? 1u << 6 : 1u << 22);
+}
+
+uint32_t i2cm_levels(void) { return GPIOE->IDR >> 4 & 3u; }
+
+/* ---- UART to the chip at other rates: DMA1 stream 5 (RX) and 6 (TX), channel 4 ---- */
+
+volatile uint8_t uart_ring[UART_RING_SIZE];
+
+void chip_uart_fast(uint32_t brr)
+{
+    while (!(USART2->SR & USART_SR_TC)) {
+    }
+    USART2->BRR = brr;
+    (void)USART2->SR;
+    (void)USART2->DR;
+    DMA1->HIFCR = 0x3Fu << 6 | 0x3Fu << 16;
+    DMA1_Stream5->PAR = DMA1_Stream6->PAR = (uint32_t)&USART2->DR;
+    DMA1_Stream5->M0AR = (uint32_t)uart_ring;
+    DMA1_Stream5->NDTR = UART_RING_SIZE;
+    DMA1_Stream5->FCR = DMA1_Stream6->FCR = 0;
+    DMA1_Stream5->CR = (4u << DMA_SxCR_CHSEL_Pos) | (2u << DMA_SxCR_PL_Pos) | DMA_SxCR_MINC | DMA_SxCR_CIRC;
+    DMA1_Stream6->CR = (4u << DMA_SxCR_CHSEL_Pos) | (1u << DMA_SxCR_PL_Pos) | DMA_SxCR_MINC |
+                       (1u << DMA_SxCR_DIR_Pos);
+    DMA1_Stream5->CR |= DMA_SxCR_EN;
+    USART2->CR3 = USART_CR3_DMAR | USART_CR3_DMAT;
+}
+
+void chip_uart_normal(void)
+{
+    while ((DMA1_Stream6->CR & DMA_SxCR_EN) || !(USART2->SR & USART_SR_TC)) {
+    }
+    USART2->CR3 = 0;
+    dma_disable(DMA1_Stream5);
+    USART2->BRR = (APB1_HZ + CHIP_BAUD / 2) / CHIP_BAUD;
+    (void)USART2->SR;
+    (void)USART2->DR;
+}
+
+uint32_t chip_uart_index(void) { return (UART_RING_SIZE - DMA1_Stream5->NDTR) % UART_RING_SIZE; }
+
+bool chip_uart_send(const uint8_t *data, uint32_t len)
+{
+    if (DMA1_Stream6->CR & DMA_SxCR_EN)
+        return false;
+    DMA1->HIFCR = 0x3Fu << 16;
+    DMA1_Stream6->M0AR = (uint32_t)data;
+    DMA1_Stream6->NDTR = len;
+    USART2->SR = ~USART_SR_TC;
+    __DMB();
+    DMA1_Stream6->CR |= DMA_SxCR_EN;
+    return true;
 }
 
 /* ---- SPI slave for the SPI master program ---- */

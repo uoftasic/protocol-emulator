@@ -18,8 +18,10 @@
 //   PHY 0-2         also read PHY 6-8 back: RMII TXD0, TXD1, TX_EN into RXD0, RXD1, CRS_DV
 //   PHY 3-5, 9      SPI slave: SCLK, MOSI, CS_N, MISO, wired to an SPI port of the MCU
 //   PHY 15          high: the same four wires carry the SPI master, PHY 6-8 and 12, instead
+//   PHY 16          high: the MCU is a master on the I2C bus, over the same four wires
 //   PHY 10, 11      I2C bus: SDA, SCL (ADV7180 TV decoder, WM8731 audio codec)
 //   PHY 13, 14      the UART wires to the MCU: TX, RX (shared with the programmer)
+//   PHY 17          high: the programmer does not hear the UART wire, so any data may be on it
 // -----------------------------------------------------------------------------
 
 `default_nettype none
@@ -85,19 +87,23 @@ module de1soc_top (
     // an Ethernet PHY. No other program uses PHY 0-2. PHY 3-5 are the SPI slave inputs while
     // SW[5:3] are down.
     assign ui_in = {SW[5:3] | {GPIO_SPI_CS_N, GPIO_SPI_MOSI, GPIO_SPI_SCLK}, SW[2:0] | uo_out[6:4],
-                    GPIO_MISO, uart_rx_sync[1]};
+                    GPIO_MISO, uart_rx_sync[1] | (uio_oe[7] & uio_out[7])};
 
     // PHY 15 is low after reset, so the FPGA drives only MISO until a program asks for more.
     wire spi_master = uio_oe[5] & uio_out[5];
+    // PHY 16 high: the pads of the I2C bus are open-drain outputs for the MCU too. A low level on
+    // the SCLK or MOSI wire pulls SCL or SDA low. The levels of SCL and SDA go back on the CS_N and
+    // MISO wires. So the MCU can address an I2C slave program, and the devices on the board.
+    wire mcu_i2c = uio_oe[6] & uio_out[6] & ~spi_master;
     assign GPIO_SPI_SCLK = spi_master ? uo_out[4] : 1'bz;
     assign GPIO_SPI_MOSI = spi_master ? uo_out[5] : 1'bz;
-    assign GPIO_SPI_CS_N = spi_master ? uo_out[6] : 1'bz;
-    assign GPIO_SPI_MISO = spi_master ? 1'bz : uo_out[7];
+    assign GPIO_SPI_CS_N = spi_master ? uo_out[6] : mcu_i2c ? FPGA_I2C_SCLK : 1'bz;
+    assign GPIO_SPI_MISO = spi_master ? 1'bz : mcu_i2c ? FPGA_I2C_SDAT : uo_out[7];
 
     // PHY 10-17 (uio). PHY 10 and 11 are real tri-state pads on the I2C bus. PHY 12 and 14
     // are inputs here. The rest are not brought out: a driven pin reads back its own output.
-    assign FPGA_I2C_SDAT = uio_oe[0] ? uio_out[0] : 1'bz;
-    assign FPGA_I2C_SCLK = uio_oe[1] ? uio_out[1] : 1'bz;
+    assign FPGA_I2C_SDAT = mcu_i2c & ~GPIO_SPI_MOSI ? 1'b0 : uio_oe[0] ? uio_out[0] : 1'bz;
+    assign FPGA_I2C_SCLK = mcu_i2c & ~GPIO_SPI_SCLK ? 1'b0 : uio_oe[1] ? uio_out[1] : 1'bz;
     assign uio_in = {uio_out[7:5] & uio_oe[7:5], uart_rx_sync[1], uio_out[3] & uio_oe[3],
                      spi_master ? GPIO_SPI_MISO : ADC_DOUT, FPGA_I2C_SCLK, FPGA_I2C_SDAT};
 

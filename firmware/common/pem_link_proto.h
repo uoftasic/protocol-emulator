@@ -38,6 +38,7 @@ extern "C" {
 #define PEM_CORE_SHIFT_CTRL     0x4u
 #define PEM_CORE_SHIFT_THRESH   0x5u
 #define PEM_CORE_CLKDIV         0x6u
+#define PEM_CORE_Y              0x8u
 #define PEM_CORE_INIT_PC        0xCu
 #define PEM_CORE_PIN_CTRL       0xDu
 #define PEM_CORE_PIN_OUT        0xEu

@@ -18,7 +18,7 @@ scenario() {    # name, bench (tb_*.v), Verilog parameter, then VAR=value settin
     local name=$1 bench=$2 param=$3
     shift 3
     local wrapper=
-    [[ $bench = board || $bench = spi_master ]] && wrapper=$root/fpga/de1soc/de1soc_top.sv
+    [[ $bench = board || $bench = spi_master || $bench = i2c_slave ]] && wrapper=$root/fpga/de1soc/de1soc_top.sv
     mkdir "$work/$name"
     iverilog -g2012 -s "tb_$bench" -P"tb_$bench.$param" -o "$work/$name/sim.vvp" \
         $sources $wrapper "$here/tb_$bench.v" > "$work/$name.log" 2>&1 || {
@@ -30,7 +30,7 @@ scenario() {    # name, bench (tb_*.v), Verilog parameter, then VAR=value settin
         >> "$work/$name.log" 2>&1
     local result=FAIL
     grep -q 'TESTS=1 PASS=1 FAIL=0' "$work/$name.log" && result=PASS
-    echo "$result $name: $(grep -oE '(SCLK /|BOARD |RMII |SPI (slave|master) ).*' "$work/$name.log" | tail -1)"
+    echo "$result $name: $(grep -oE '(SCLK /|BOARD |RMII |SPI (slave|master) |I2C slave ).*' "$work/$name.log" | tail -1)"
     [ $result = PASS ] || { grep -E 'Error|error|assert' "$work/$name.log" | tail -8; return 1; }
 }
 
@@ -61,6 +61,17 @@ run board_i2c         board ADC_AD7928=0 COMBO=i2c
 run board_i2c_400k    board I2C_FAST=1 COMBO=i2c FAST=1
 # The timing check of standard mode must notice the fast program
 run board_i2c_too_fast board I2C_FAST=0 COMBO=i2c FAST=1 EXPECT=fail
+# I2C master with open-drain SCL, without and with a device that stretches the clock
+run board_i2c_od_400k    board I2C_FAST=1 COMBO=i2c_od FAST=1
+run board_i2c_od_100k    board I2C_FAST=0 COMBO=i2c_od
+run board_i2c_od_stretch board I2C_FAST=1 COMBO=i2c_od FAST=1 STRETCH=1
+# UART programs at other rates, and with a peer that is 3 % off
+for baud in 9600 230400 460800 921600 1000000 2500000 3125000; do
+    run board_uart_$baud board ADC_AD7928=0 COMBO=uart BAUD=$baud
+done
+run board_uart_fast_peer board ADC_AD7928=0 COMBO=uart SKEW=3
+run board_uart_slow_peer board ADC_AD7928=0 COMBO=uart SKEW=-3
+run board_uart_wrong_peer board ADC_AD7928=0 COMBO=uart SKEW=8 EXPECT=fail
 # 10 Mbit/s Ethernet: MDIO, RMII TX and RMII RX programs against a PHY model
 run rmii_tx     rmii MISO_DELAY_NS=22 SCENARIO=tx
 run rmii_rx     rmii MISO_DELAY_NS=22 SCENARIO=rx
@@ -78,6 +89,11 @@ for mode in 0 1 2 3; do
 done
 run spi_master_div2     spi_master SLAVE_DELAY_NS=40 MODE=0 CLKDIV=2
 run spi_master_too_slow spi_master SLAVE_DELAY_NS=230 MODE=0 EXPECT=fail
+# I2C slave with an external master and traffic for other devices on the bus
+run i2c_slave_400k     i2c_slave MISO_DELAY_NS=22 KHZ=400
+run i2c_slave_100k     i2c_slave MISO_DELAY_NS=22 KHZ=100 ADDR=0x2D
+run i2c_slave_slow_mcu i2c_slave MISO_DELAY_NS=22 KHZ=400 MCU_US=60 ADDR=0x77
+run i2c_slave_too_fast i2c_slave MISO_DELAY_NS=22 KHZ=400 LOW_NS=300 HIGH_NS=200 EXPECT=fail
 
 [ ${#pids[@]} -gt 0 ] || { echo "no scenario matches: $*"; exit 1; }
 failed=0

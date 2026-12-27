@@ -8,7 +8,7 @@ the reference for the MCU behaviour.
 | Path | Content |
 | ---- | ------- |
 | `common/pem_link_proto.[ch]` | Protocol layer in plain C: records, MISO ring, MOSI parser, credit, NACK resend, watchdog |
-| `common/pem_programs.[ch]` | Core programs (UART, SPI master and slave, I2C master, RMII, MDIO) and their loader |
+| `common/pem_programs.[ch]` | Core programs (UART, SPI and I2C master and slave, RMII, MDIO) and their loader |
 | `common/pem_eth.[ch]` | Ethernet frames to link bytes and back: FCS, padding, framing; MDIO accesses |
 | `common/test_pem_link_proto.c` | PC unit test against a byte-level model of the PEm side |
 | `cosim/` | The protocol layer against the chip RTL |
@@ -39,8 +39,9 @@ protocol programs inside the FPGA wrapper, with models of the ADC and of an I2C 
 check bus timing. The `rmii_*` scenarios run the Ethernet programs against a PHY model.
 The `spi_slave_*`
 scenarios clock the chip from an external SPI master, and in the `spi_master_*` scenarios the chip
-clocks an external slave that checks bus timing. `run.sh board` runs only one group. The co-simulation does not cover `board.c`
-and `main.c`: SPI, DMA and pin setup are only tested on the boards.
+clocks an external slave that checks bus timing. The `i2c_slave_*` scenarios have an external I2C
+master at the limits of the I2C timing. `run.sh board` runs only one group. The co-simulation does
+not cover `board.c` and `main.c`: SPI, DMA and pin setup are only tested on the boards.
 
 ## Build, program, run
 
@@ -51,7 +52,8 @@ cd firmware/stm32f446
 ./get_cmsis.ps1     # once: downloads the CMSIS headers into cmsis/
 gmake               # build/firmware.bin
 ./flash.ps1         # copies the image to the ST-LINK drive, no driver needed
-./run.ps1 a         # stages 2 to 9; also 2 ... 9, b (throughput), l (60 s soak), e (3 min Ethernet), s (SPI slave), m (SPI master), r
+./run.ps1 a -Seconds 400   # everything: 2 ... 9, i (I2C slave), u (UART rates)
+./run.ps1 l -Seconds 75    # one command. Longer runs: l (60 s soak), e (Ethernet), s (SPI slave), m (SPI master), j (I2C slave), v (UART)
 ```
 
 ## How the link is driven
@@ -74,15 +76,71 @@ The cores share 32 instruction words, so only some programs fit at once:
 | --- | ----- | ----- | ------------------- |
 | UART TX, UART RX, SPI master for the ADC | 0, 1, 2 | 20 | USART2 of the STM32; LTC2308 ADC on the DE1-SoC |
 | UART TX, UART RX, I2C master | 0, 1, 3 | 31 | USART2 of the STM32; ADV7180 and WM8731 on the DE1-SoC |
+| UART TX, UART RX, I2C master with stretching | 0, 1, 3 | 19 | The same, and the STM32 holding SCL |
 | RMII TX, RMII RX, MDIO | 0, 1, 2 | 28 | RMII loopback in the FPGA; no Ethernet PHY yet |
+| I2C slave | any one | 32 | The STM32 as I2C master |
 
-UART runs at 115200 baud and the SPI master for the ADC at 3.1 MHz (mode 0, 16-bit frames).
+The SPI master for the ADC runs at 3.1 MHz (mode 0, 16-bit frames).
 
-## I2C master
+## UART
+
+8N1. The programs are set to 115200 baud. `PEM_UART_CLKDIV(baud)` gives the divider for another rate.
+
+| Test, both directions at once | Result |
+| ----------------------------- | ------ |
+| Simulation, 9600, 115200, 230400, 460800, 921600, 1 M, 2.5 M and 3.125 Mbaud | All bytes right |
+| Simulation, 115200 with a peer 3 % fast or slow | All bytes right |
+| Simulation, peer 8 % fast | Errors, as it must be |
+| Boards, 11 rates from 9600 baud to 2.5 Mbaud (`run.ps1 v`) | 4,065,200 bytes out and 4,110,336 in, no error |
+| Boards, 115200 with the STM32 2.8 % fast or slow | No error |
+
+The first version of UART RX lost bytes when a peer that was 3 % fast sent back to back. It waited
+almost a full bit after the last sample. The tests with an exact peer did not show this.
+Stop bits are not checked: a framing error is not reported.
+
+## I2C master with clock stretching
+
+`pem_prog_i2c_od` (7 words) has both lines open drain and waits until SCL is really high. The MCU
+sends one link byte per SCL pulse, made by `pem_i2c_od_unit()`, so this program needs 9 to 13 link
+bytes per I2C byte. The two programs of the next section need 2.
+
+| Test | Result |
+| ---- | ------ |
+| Simulation, 394 and 99 kHz, device that checks bus timing | No error |
+| Simulation, 400 kHz, device holds SCL up to 6 us | No error |
+| Boards, ADV7180, 100 and 400 kHz setting | 3,632 and 7,577 register rounds in 3 s, no error |
+| Boards, 400 kHz, the STM32 holds SCL up to 23 us, 44,585 times | 5,986 rounds in 3 s, no error |
+
+There is no arbitration for a bus with several masters.
+
+## I2C slave
+
+`pem_prog_i2c_slave` answers one 7-bit address at up to 400 kHz. It takes **all 32 instruction
+words**, so nothing else can run beside it. The MCU sees each byte as a link record, and
+`pem_i2c_slave_record()` turns it into calls of a device: `start`, `write`, `read`. The chip holds SCL
+low after every byte for this address until the answer is there, so a slow MCU slows the bus
+down but breaks nothing. **A master that does not support clock stretching cannot use this slave.**
+Traffic for other addresses is not touched and not stretched.
+
+| Test | Result |
+| ---- | ------ |
+| Simulation, 100 and 400 kHz at the limits of the I2C timing, three addresses | No error; SDA valid 0.24 us after SCL falls (limit 0.9 us) |
+| Simulation, MCU 60 us late with every answer | No error, SCL held up to 78 us |
+| Simulation, SCL low 500 ns and high 260 ns | No error |
+| Simulation, SCL low 300 to 400 ns, high 200 to 260 ns | Errors |
+| Boards, STM32 as master at 106 and 381 kHz, four addresses, 6 s each (`run.ps1 j`) | 183,083 bytes in, 148,346 out, no error; SCL held up to 36 us per byte |
+| Boards, in between: ADV7180, WM8731, absent addresses | 85,907 transfers, none disturbed |
+| Boards, all addresses 0x08 to 0x77 | Only this slave, the ADV7180 and the WM8731 acknowledge |
+
+- With stretching the net rate on the boards is well below the bit rate.
+- A STOP is not reported. The byte fetched for a read that the master ended is taken back at the next
+  START (`unread`).
+- General call, 10-bit addresses and several addresses on one core are not implemented.
+
+## I2C master with push-pull SCL
 
 The same 19 words run at 95 kHz (`pem_prog_i2c`) and at 397 kHz (`pem_prog_i2c_400k`). Only the
-clock divider differs. SDA is open drain, SCL is push-pull, so a device that stretches the clock is
-not supported.
+clock divider differs. SDA is open drain, SCL is push-pull, so they do not work with a device that stretches the clock.
 
 | 400 kHz program | Value | Fast mode limit |
 | --------------- | ----- | --------------- |
@@ -107,6 +165,7 @@ for a whole frame of 1 to 256 bytes. The first link byte of a frame is its lengt
 | Simulation, each mode at 4.17 MHz, mode 0 at 2.08 MHz, slave with 40 ns delay | All frames right, no timing error; MOSI set-up 40 ns or more, hold 120 ns or more |
 | Simulation, slave with 230 ns delay | MISO wrong, as it must be |
 | Boards, each mode at 4.17 and 2.08 MHz, SPI4 of the STM32 as slave (`run.ps1 m`) | 17,891,752 bytes each way in 550,506 frames of 1 to 64 bytes, no error |
+| Boards, the same with every 16th frame 193 to 256 bytes long | 17,927,076 bytes each way in 402,862 frames, no error |
 
 - The board test checks data and frame ends, not edge timing. That each mode uses the right edges
   is shown by the simulation.
@@ -186,7 +245,7 @@ room temperature. In stage 5 and the soak every byte is echoed by the cores and 
 | Stage 4: echo `5A C3 81 7E` at /16, `miso_dly` 3 | Echo correct, ACK C = 4, no NACK, no error status |
 | Stage 5: injected gaps, /16, one SM | 545 gaps, 545 NACKs, all bytes intact |
 | Stage 5: injected gaps, /4, four SMs | 650 gaps, 650 NACKs, all bytes intact |
-| Stage 6: UART both ways, during all of the below | About 70,000 bytes each way, no error |
+| Stage 6: UART both ways, during all of the below | About 36,000 bytes each way beside each of the six programs, no error |
 | Stage 6: SPI to the LTC2308 | 52,664 frames, none missing, the 4 bits after each result always 0 |
 | Stage 6: I2C to the ADV7180, 95 kHz | IDENT 0x1C; 3,742 register write and read-back rounds in 3 s, no error |
 | Stage 6: the same at 397 kHz | IDENT 0x1C; 11,045 rounds in 3 s, no error |
