@@ -18,7 +18,7 @@ set_input_delay  -clock CLOCK_50 -min 0.0 [get_ports GPIO_MISO]
 set_false_path -hold -from [get_ports GPIO_MISO]
 
 # ---- Asynchronous or slow pins ----
-# UART RX goes to a two-flop synchronizer in de1soc_top, reset to one in pem_system.
+# UART RX goes to a two-flop synchronizers in pem_system and the GPIO mapping table, reset to one in pem_system.
 set_false_path -from [get_ports {GPIO_UART_RX GPIO_MCU_RST_N KEY[*] SW[*]}]
 set_false_path -to   [get_ports {GPIO_UART_TX LEDR[*] HEX0[*] HEX1[*] HEX2[*] HEX3[*] HEX4[*] HEX5[*]}]
 # SPI port to the MCU: the inputs go to the two-flop synchronizers in the GPIO mapping table. MISO

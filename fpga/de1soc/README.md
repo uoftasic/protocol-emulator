@@ -6,7 +6,7 @@ PLL, so the UART stays at 115200 baud. An STM32 NUCLEO-F446ZE plays the MCU.
 
 | File | Purpose |
 | ---- | ------- |
-| `de1soc_top.sv` | Wrapper: pins, reset, UART RX synchronizer, LEDs |
+| `de1soc_top.sv` | Wrapper: pins, reset, LEDs |
 | `de1soc_top.sdc` | 50 MHz clock, SPI pin budgets, false paths |
 | `create_project.tcl` | Creates the Quartus project in `build/` from `info.yaml` |
 
@@ -103,7 +103,7 @@ Quartus 18.1 rejects a few constructs in `gpio_mapping_table.sv`, `pem_core_arra
 and `uart-controller.sv`. `create_project.tcl` rewrites them in the copy it compiles,
 `build/rtl`, and stops if a rewrite no longer matches the source. `src/` is not changed.
 
-Result at 50 MHz: 3,515 ALMs (11 %), worst setup slack +0.212 ns (slow model, 85 C).
+Result at 50 MHz: 3,530 ALMs (11 %), worst setup slack +0.100 ns (slow model, 85 C).
 
-`uart-controller.sv` samples its RX input without a synchronizer. The wrapper adds one, so
-this prototype does not exercise that path as the ASIC will have it.
+The wrapper adds no synchronizer to the UART RX, so the one in `pem_system` is tested here as in the
+ASIC.

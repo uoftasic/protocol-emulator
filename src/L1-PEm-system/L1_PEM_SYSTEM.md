@@ -3,7 +3,7 @@
 `pem_system` ([pem_system.sv](pem_system.sv)) is the L1 top of the PEm design.
 The Tiny Tapeout wrapper `tt_um_uoftasic_protocol_emulator`
 ([project.v](../project.v)) instantiates it and maps the Tiny Tapeout pins
-onto its ports. `pem_system` holds the reset synchroniser, the host programmer
+onto its ports. `pem_system` holds the reset and UART RX synchronisers, the host programmer
 UART, the temporary UART programmer, the L2 engine, the PEm Link block and
 its CSR bank.
 
@@ -39,6 +39,7 @@ The engine and UART are documented in
 
 - **Programmer UART.** `uart_controller` is on the UART pins at 50 MHz,
   115200 baud, 8N1. It receives on `UART_RX` and transmits on `UART_TX`.
+  `UART_RX` is asynchronous to `clk` and passes two flops first (idle high in reset).
 - **Temporary programmer.** `temp_uart_programmer` turns UART bytes into engine
   CSR and IMEM accesses and sends CSR read replies back on the UART. See
   "Temporary programmer" below.

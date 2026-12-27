@@ -75,11 +75,7 @@ module de1soc_top (
     // unpowered MCU does not hold the design in reset. pem_system synchronizes rst_n.
     wire rst_n = KEY[0] & GPIO_MCU_RST_N;
 
-    // uart_controller samples i_uart_rx directly in its FSM. The MCU's UART is
-    // asynchronous to CLOCK_50, and Quartus re-encodes the FSM (one-hot), so the line is
-    // synchronized here. It adds two clocks (40 ns) to an 8.68 us bit.
-    reg [1:0] uart_rx_sync = 2'b11;
-    always @(posedge CLOCK_50) uart_rx_sync <= {uart_rx_sync[0], GPIO_UART_RX};
+    // The UART wire is not synchronized here: pem_system and the GPIO mapping table do that.
 
     // MISO is NOT synchronized: miso_dly counts clocks from the SCLK falling edge to the
     // sample, so extra flops here would shift the window being measured.
@@ -87,7 +83,7 @@ module de1soc_top (
     // an Ethernet PHY. No other program uses PHY 0-2. PHY 3-5 are the SPI slave inputs while
     // SW[5:3] are down.
     assign ui_in = {SW[5:3] | {GPIO_SPI_CS_N, GPIO_SPI_MOSI, GPIO_SPI_SCLK}, SW[2:0] | uo_out[6:4],
-                    GPIO_MISO, uart_rx_sync[1] | (uio_oe[7] & uio_out[7])};
+                    GPIO_MISO, GPIO_UART_RX | (uio_oe[7] & uio_out[7])};
 
     // PHY 15 is low after reset, so the FPGA drives only MISO until a program asks for more.
     wire spi_master = uio_oe[5] & uio_out[5];
@@ -104,7 +100,7 @@ module de1soc_top (
     // are inputs here. The rest are not brought out: a driven pin reads back its own output.
     assign FPGA_I2C_SDAT = mcu_i2c & ~GPIO_SPI_MOSI ? 1'b0 : uio_oe[0] ? uio_out[0] : 1'bz;
     assign FPGA_I2C_SCLK = mcu_i2c & ~GPIO_SPI_SCLK ? 1'b0 : uio_oe[1] ? uio_out[1] : 1'bz;
-    assign uio_in = {uio_out[7:5] & uio_oe[7:5], uart_rx_sync[1], uio_out[3] & uio_oe[3],
+    assign uio_in = {uio_out[7:5] & uio_oe[7:5], GPIO_UART_RX, uio_out[3] & uio_oe[3],
                      spi_master ? GPIO_SPI_MISO : ADC_DOUT, FPGA_I2C_SCLK, FPGA_I2C_SDAT};
 
     assign ADC_SCLK   = uo_out[4];
