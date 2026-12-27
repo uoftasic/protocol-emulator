@@ -47,6 +47,14 @@ extern const pem_program_t pem_prog_uart_rx;    /* PHY 14 */
  * before each frame, which is the conversion time of an LTC2308. */
 extern const pem_program_t pem_prog_spi_adc;
 
+/* SPI slave, modes 0 to 3 (the index), MSB first, full duplex. PHY 3 SCLK, 4 MOSI, 9 MISO, 5 CS_N.
+ * The link must supply the reply bytes in advance: an empty FIFO loses bit alignment.
+ * pem_prog_spi_slave does not look at CS_N. pem_prog_spi_slave_cs (mode 0) ignores clocks with
+ * CS_N high. Neither restarts a byte when CS_N rises in the middle of it, and MISO is always
+ * driven. */
+extern const pem_program_t pem_prog_spi_slave[4];
+extern const pem_program_t pem_prog_spi_slave_cs;
+
 /* I2C master, 95 kHz. PHY 10 SDA (open drain), 11 SCL (push-pull: no clock stretching).
  * The unit is one byte plus its acknowledge, with an optional START before and STOP after.
  * Each unit takes two link bytes and returns two: the byte on the bus, and the ACK bit. */

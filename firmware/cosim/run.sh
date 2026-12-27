@@ -14,7 +14,7 @@ gcc -std=gnu99 -Wall -Wextra -O2 -shared -fPIC -I"$here/../common" \
     "$here/../common/pem_programs.c" "$here/../common/pem_eth.c" || exit 1
 sources=$(sed -n '/source_files:/,/^# The pinout/s/^ *- *"\([^"]*\)".*/\1/p' "$root/info.yaml" | tr -d '\r' | sed "s|^|$rtl/|")
 
-scenario() {    # name, bench (cosim, board or rmii), Verilog parameter, then VAR=value settings
+scenario() {    # name, bench (tb_*.v), Verilog parameter, then VAR=value settings
     local name=$1 bench=$2 param=$3
     shift 3
     local wrapper=
@@ -30,7 +30,7 @@ scenario() {    # name, bench (cosim, board or rmii), Verilog parameter, then VA
         >> "$work/$name.log" 2>&1
     local result=FAIL
     grep -q 'TESTS=1 PASS=1 FAIL=0' "$work/$name.log" && result=PASS
-    echo "$result $name: $(grep -oE '(SCLK /|BOARD |RMII ).*' "$work/$name.log" | tail -1)"
+    echo "$result $name: $(grep -oE '(SCLK /|BOARD |RMII |SPI slave ).*' "$work/$name.log" | tail -1)"
     [ $result = PASS ] || { grep -E 'Error|error|assert' "$work/$name.log" | tail -8; return 1; }
 }
 
@@ -62,6 +62,13 @@ run board_i2c         board ADC_AD7928=0 COMBO=i2c
 run rmii_tx     rmii MISO_DELAY_NS=22 SCENARIO=tx
 run rmii_rx     rmii MISO_DELAY_NS=22 SCENARIO=rx
 run rmii_duplex rmii MISO_DELAY_NS=22 SCENARIO=duplex
+# SPI slave with an external master
+for mode in 0 1 2 3; do
+    run spi_slave_mode$mode spi_slave MISO_DELAY_NS=22 MODE=$mode HALF_PS=${HALF_PS:-119900}
+done
+run spi_slave_cs        spi_slave MISO_DELAY_NS=22 MODE=0 CS=1 HALF_PS=${HALF_PS:-119900}
+# At 5 MHz MISO comes too late
+run spi_slave_too_fast  spi_slave MISO_DELAY_NS=22 MODE=0 HALF_PS=100300 EXPECT=fail
 
 [ ${#pids[@]} -gt 0 ] || { echo "no scenario matches: $*"; exit 1; }
 failed=0

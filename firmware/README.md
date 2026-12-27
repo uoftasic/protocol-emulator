@@ -8,7 +8,7 @@ the reference for the MCU behaviour.
 | Path | Content |
 | ---- | ------- |
 | `common/pem_link_proto.[ch]` | Protocol layer in plain C: records, MISO ring, MOSI parser, credit, NACK resend, watchdog |
-| `common/pem_programs.[ch]` | Core programs (UART, SPI master, I2C master, RMII, MDIO) and their loader |
+| `common/pem_programs.[ch]` | Core programs (UART, SPI master and slave, I2C master, RMII, MDIO) and their loader |
 | `common/pem_eth.[ch]` | Ethernet frames to link bytes and back: FCS, padding, framing; MDIO accesses |
 | `common/test_pem_link_proto.c` | PC unit test against a byte-level model of the PEm side |
 | `cosim/` | The protocol layer against the chip RTL |
@@ -37,7 +37,8 @@ It covers one and four SMs at /4 and /8, SEQ wrap, injected gaps, slow servicing
 setting that must fail (`miso_dly` 1 with a 22 ns MCU delay). The `board_*` scenarios run the
 protocol programs inside the FPGA wrapper, with models of the ADC and of an I2C device that
 check bus timing. The `rmii_*` scenarios run the Ethernet programs against a PHY model.
-`run.sh board` runs only one group. The co-simulation does not cover `board.c`
+The `spi_slave_*`
+scenarios clock the chip from an external SPI master. `run.sh board` runs only one group. The co-simulation does not cover `board.c`
 and `main.c`: SPI, DMA and pin setup are only tested on the boards.
 
 ## Build, program, run
@@ -76,6 +77,25 @@ The cores share 32 instruction words, so only some programs fit at once:
 
 UART runs at 115200 baud, SPI at 3.1 MHz (mode 0, 16-bit frames), I2C at 95 kHz. SDA is open
 drain, SCL is push-pull, so a device that stretches the clock is not supported.
+
+## SPI slave
+
+`pem_prog_spi_slave[mode]` (5 words) covers modes 0 to 3, MSB first, full duplex.
+`pem_prog_spi_slave_cs` (9 words, mode 0) also ignores clocks while CS_N is high. **Simulated
+only, not tried on the boards.** 512 random bytes each way, SCLK not related to the chip clock:
+
+| SCLK | Result |
+| ---- | ------ |
+| 1.00 and 4.17 MHz | No error in any mode or with CS_N |
+| 4.34 MHz | No error in modes 0 to 3; with CS_N the MISO set-up time is too short |
+| 4.53 MHz and above | Fails: MISO is too late for the master. MOSI was still received correctly up to 5 MHz |
+
+- MISO changes 4 to 5 chip clocks after the SCLK edge: two input flip-flops, then WAIT and OUT.
+  Half an SCLK period has to cover that, the pads (10 ns assumed) and the set-up time of the
+  master (5 ns assumed).
+- The MCU has to supply reply bytes in advance. If the FIFO is empty the core loses bit alignment.
+- CS_N does not restart a byte, so frames have to be whole bytes. MISO is always driven, so the
+  slave cannot share MISO with another device.
 
 ## Ethernet over RMII
 

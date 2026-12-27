@@ -96,13 +96,16 @@ static void write_csr(uint8_t addr, uint16_t value)
     writes[num_writes++] = 1u << 24 | (uint32_t)addr << 16 | value;
 }
 
-/* prog: 0 UART TX, 1 UART RX, 2 SPI, 3 I2C, 4 RMII TX, 5 RMII RX, 6 MDIO. Returns the next free address, 0 if full. */
+/* prog: 0 UART TX, 1 UART RX, 2 SPI, 3 I2C, 4 RMII TX, 5 RMII RX, 6 MDIO,
+ * 7 to 10 SPI slave mode 0 to 3, 11 SPI slave with CS_N. Returns the next free address, 0 if full. */
 uint32_t cs_load(int prog, uint8_t core, uint8_t at)
 {
     static const pem_program_t *const progs[] = {&pem_prog_uart_tx, &pem_prog_uart_rx,
                                                  &pem_prog_spi_adc, &pem_prog_i2c,
                                                  &pem_prog_rmii_tx, &pem_prog_rmii_rx,
-                                                 &pem_prog_mdio};
+                                                 &pem_prog_mdio, &pem_prog_spi_slave[0],
+                                                 &pem_prog_spi_slave[1], &pem_prog_spi_slave[2],
+                                                 &pem_prog_spi_slave[3], &pem_prog_spi_slave_cs};
     return pem_program_load(progs[prog], core, at, write_imem, write_csr);
 }
 

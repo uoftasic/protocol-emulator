@@ -73,6 +73,44 @@ const pem_program_t pem_prog_spi_adc = {
     .num_pins = 4, .pins = {{7, 0}, {6, 1}, {8, 2}, {12, 3}},
 };
 
+/* ---- SPI slave, 8-bit bytes, MSB first: VIO0 MISO, VIO1 MOSI, VIO2 SCLK, VIO3 CS_N ----
+ * Inputs pass two flip-flops, so MISO changes 4 to 5 clocks after the SCLK edge. The first bit
+ * is on MISO before CS_N falls. The loop takes 8 clocks per bit, 10 with the CS_N check. */
+#define SPI_SLAVE_PINS .num_pins = 3, .pins = {{9, 0}, {4, 1}, {3, 2}}
+#define SPI_SLAVE_CPHA0(cpol) { SET(IN_BASE, 1, 0), \
+    OUT(PINS, 1, 0), WAIT_PIN(!(cpol), 2, 0), IN(PINS, 1, 0), WAIT_PIN(cpol, 2, 0) }
+#define SPI_SLAVE_CPHA1(cpol) { SET(IN_BASE, 1, 0), \
+    WAIT_PIN(!(cpol), 2, 0), OUT(PINS, 1, 0), WAIT_PIN(cpol, 2, 0), IN(PINS, 1, 0) }
+
+static const uint16_t spi_slave_words[4][5] = {
+    SPI_SLAVE_CPHA0(0), SPI_SLAVE_CPHA1(0), SPI_SLAVE_CPHA0(1), SPI_SLAVE_CPHA1(1),
+};
+
+#define SPI_SLAVE(mode) { \
+    .name = "SPI slave, mode " #mode, .words = spi_slave_words[mode], .len = 5, .wrap_to = 1, \
+    .shift_ctrl = 0xC, .clkdiv = 0x0010, .pin_out = 0, .pin_dir = 0x1, SPI_SLAVE_PINS }
+
+const pem_program_t pem_prog_spi_slave[4] = {SPI_SLAVE(0), SPI_SLAVE(1), SPI_SLAVE(2), SPI_SLAVE(3)};
+
+/* Mode 0. A clock pulse with CS_N high is for another device and is skipped. */
+static const uint16_t spi_slave_cs_words[] = {
+    SET(IN_BASE, 1, 0),
+    JMP(ALWAYS, 4, 0),
+    WAIT_PIN(0, 2, 0),          /* 2: skip this pulse, keep the bit on MISO */
+    JMP(ALWAYS, 5, 0),
+    OUT(PINS, 1, 0),            /* 4: */
+    WAIT_PIN(1, 2, 0),          /* 5: */
+    JMP(PIN, 2, 0),
+    IN(PINS, 1, 0),
+    WAIT_PIN(0, 2, 0),
+};
+
+const pem_program_t pem_prog_spi_slave_cs = {
+    .name = "SPI slave, mode 0, CS_N", .words = spi_slave_cs_words, .len = 9, .wrap_to = 4,
+    .shift_ctrl = 0xC, .clkdiv = 0x0010, .pin_ctrl = 0x0030, .pin_out = 0, .pin_dir = 0x1,
+    .num_pins = 4, .pins = {{9, 0}, {4, 1}, {3, 2}, {5, 3}},
+};
+
 /* ---- I2C master: VIO0 SDA, VIO1 SCL. One cycle is 25 clocks (500 ns). ----
  * The SDA latch stays 0 and its direction bit pulls the line low, so the link carries
  * inverted data. Bits of a unit, MSB first: start, 8 inverted data bits, drive-ACK, stop, 5
