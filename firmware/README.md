@@ -50,7 +50,7 @@ cd firmware/stm32f446
 ./get_cmsis.ps1     # once: downloads the CMSIS headers into cmsis/
 gmake               # build/firmware.bin
 ./flash.ps1         # copies the image to the ST-LINK drive, no driver needed
-./run.ps1 a         # stages 2 to 7; also 2 ... 7, b (throughput), l (60 s soak), e (3 min Ethernet), r
+./run.ps1 a         # stages 2 to 8; also 2 ... 8, b (throughput), l (60 s soak), e (3 min Ethernet), s (SPI slave), r
 ```
 
 ## How the link is driven
@@ -81,14 +81,21 @@ drain, SCL is push-pull, so a device that stretches the clock is not supported.
 ## SPI slave
 
 `pem_prog_spi_slave[mode]` (5 words) covers modes 0 to 3, MSB first, full duplex.
-`pem_prog_spi_slave_cs` (9 words, mode 0) also ignores clocks while CS_N is high. **Simulated
-only, not tried on the boards.** 512 random bytes each way, SCLK not related to the chip clock:
+`pem_prog_spi_slave_cs` (9 words, mode 0) also ignores clocks while CS_N is high. **Full
+duplex works up to about 4.2 MHz**, in simulation and on the boards. On the boards SPI4 of the
+STM32 is the external master, over four extra wires, with its own crystal.
 
-| SCLK | Result |
-| ---- | ------ |
-| 1.00 and 4.17 MHz | No error in any mode or with CS_N |
-| 4.34 MHz | No error in modes 0 to 3; with CS_N the MISO set-up time is too short |
-| 4.53 MHz and above | Fails: MISO is too late for the master. MOSI was still received correctly up to 5 MHz |
+| SCLK | Simulation | Boards |
+| ---- | ---------- | ------ |
+| 1.00 MHz | No error | Not run |
+| 2.81 and 4.00 MHz | 3.98 MHz: no error | No error in any mode or with CS_N |
+| 4.17 / 4.18 MHz | No error | No error (mode 0, and with CS_N) |
+| 4.34 / 4.37 MHz | No error in modes 0 to 3, set-up too short with CS_N | MISO errors |
+| 4.5 MHz and above | MISO errors | MISO errors |
+
+Only the reply on MISO limits this. MOSI was received without error up to 5.62 MHz on the boards,
+and up to 4.75 MHz with the CS_N check. The longer run (`run.ps1 s`), at 2.81 and 4.00 MHz, carried
+21,630,948 bytes each way without an error.
 
 - MISO changes 4 to 5 chip clocks after the SCLK edge: two input flip-flops, then WAIT and OUT.
   Half an SCLK period has to cover that, the pads (10 ns assumed) and the set-up time of the

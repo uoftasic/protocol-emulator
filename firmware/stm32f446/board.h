@@ -23,6 +23,9 @@ void delay_us(uint32_t us);
 /* Run the core at 90 MHz instead of 180. Peripheral clocks and millis() stay the same;
  * cycles() and delay_us() then run at half speed. */
 void board_cpu_half(bool half);
+/* Change the system clock, 100 to 180 MHz, to get SPI master rates between the powers of two. The
+ * UARTs and millis() are adjusted; cycles() and delay_us() are not. */
+void board_sysclk(uint32_t mhz);
 void leds(bool green, bool blue, bool red);
 
 /* Debug console: USART3 on the ST-LINK virtual COM port, 115200 8N1 */
@@ -54,5 +57,15 @@ uint32_t sclk_count(void);
 void sclk_count_stop(void);
 /* Pin levels: bit 0 SCLK_RX, bit 1 SCLK_TX, bit 2 MOSI */
 uint32_t spi_pin_levels(void);
+
+/* SPI4 as the master of an SPI slave program: PE2 SCK, PE6 MOSI, PE5 MISO, PE4 CS_N (GPIO).
+ * SCK = system clock / 2^(br + 2). */
+void spim_start(uint8_t mode, uint8_t br);
+void spim_select(bool on);
+void spim_transfer(const uint8_t *tx, uint8_t *rx, uint32_t len);   /* returns at once */
+bool spim_busy(void);
+/* Wire test: drive the three outputs as plain GPIOs (bit 0 SCK, 1 MOSI, 2 CS_N), read MISO */
+void spim_wires(uint32_t levels);
+bool spim_miso(void);
 
 #endif

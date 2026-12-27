@@ -8,10 +8,15 @@
  *   PD6  AF7 USART2_RX  <- chip UART TX
  *   PD4  open drain     -> chip reset, active low (pull-up in the FPGA)
  *   PD8 / PD9 AF7 USART3, ST-LINK virtual COM port
+ *   PE2  AF5 SPI4_SCK   -> SCLK of the SPI slave program
+ *   PE6  AF5 SPI4_MOSI  -> its MOSI
+ *   PE5  AF5 SPI4_MISO  <- its MISO
+ *   PE4  output         -> its CS_N
  *   PB0 green, PB7 blue, PB14 red LED
  *
  * DMA (RM0390 request mapping): SPI1_TX = DMA2 stream 3 channel 3,
- * SPI3_RX = DMA1 stream 0 channel 0.
+ * SPI3_RX = DMA1 stream 0 channel 0, SPI4_RX = DMA2 stream 0 channel 4, SPI4_TX = DMA2 stream 1
+ * channel 4.
  */
 #include "board.h"
 
@@ -98,10 +103,10 @@ void board_init(void)
     SysTick_Config(SYSCLK_HZ / 1000u);
 
     RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN | RCC_AHB1ENR_GPIOBEN | RCC_AHB1ENR_GPIOCEN |
-                    RCC_AHB1ENR_GPIODEN | RCC_AHB1ENR_DMA1EN | RCC_AHB1ENR_DMA2EN;
+                    RCC_AHB1ENR_GPIODEN | RCC_AHB1ENR_GPIOEEN | RCC_AHB1ENR_DMA1EN | RCC_AHB1ENR_DMA2EN;
     RCC->APB1ENR |= RCC_APB1ENR_USART2EN | RCC_APB1ENR_USART3EN | RCC_APB1ENR_SPI3EN |
                     RCC_APB1ENR_TIM2EN;
-    RCC->APB2ENR |= RCC_APB2ENR_SPI1EN;
+    RCC->APB2ENR |= RCC_APB2ENR_SPI1EN | RCC_APB2ENR_SPI4EN;
     (void)RCC->APB2ENR;
 
     pin_setup(GPIOB, 0, 1, 0, 0, false, false);
@@ -123,6 +128,31 @@ void board_init(void)
     pin_setup(GPIOA, 6, 2, 5, 3, false, false);
     pin_setup(GPIOC, 10, 2, 6, 3, false, false);
     pin_setup(GPIOC, 12, 2, 6, 3, false, false);
+    pin_setup(GPIOE, 5, 0, 0, 0, false, true);
+    spim_wires(4);
+}
+
+void board_sysclk(uint32_t mhz)
+{
+    while (!(USART2->SR & USART_SR_TC) || !(USART3->SR & USART_SR_TC)) {
+    }
+    RCC->CFGR = (RCC->CFGR & ~RCC_CFGR_SW) | RCC_CFGR_SW_HSE;
+    while ((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_HSE) {
+    }
+    RCC->CR &= ~RCC_CR_PLLON;
+    while (RCC->CR & RCC_CR_PLLRDY) {
+    }
+    RCC->PLLCFGR = (RCC->PLLCFGR & ~RCC_PLLCFGR_PLLN) | (mhz << RCC_PLLCFGR_PLLN_Pos);
+    RCC->CR |= RCC_CR_PLLON;
+    while (!(RCC->CR & RCC_CR_PLLRDY)) {
+    }
+    RCC->CFGR = (RCC->CFGR & ~RCC_CFGR_SW) | RCC_CFGR_SW_PLL;
+    while ((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_PLL) {
+    }
+    SysTick_Config(mhz * 1000u);
+    uint32_t apb1 = mhz * 250000u;
+    USART2->BRR = (apb1 + CHIP_BAUD / 2) / CHIP_BAUD;
+    USART3->BRR = (apb1 + 57600u) / 115200u;
 }
 
 void board_cpu_half(bool half)
@@ -262,3 +292,54 @@ uint32_t spi_pin_levels(void)
     return ((GPIOA->IDR >> 5) & 1u) | (((GPIOC->IDR >> 10) & 1u) << 1) |
            (((GPIOC->IDR >> 12) & 1u) << 2);
 }
+
+/* ---- SPI master for the SPI slave program ---- */
+
+void spim_wires(uint32_t levels)
+{
+    static const uint8_t pins[3] = {2, 6, 4};
+    for (int i = 0; i < 3; i++) {
+        GPIOE->BSRR = levels >> i & 1u ? 1u << pins[i] : 1u << (pins[i] + 16);
+        pin_setup(GPIOE, pins[i], 1, 0, 1, false, false);
+    }
+}
+
+bool spim_miso(void) { return (GPIOE->IDR >> 5 & 1u) != 0; }
+void spim_select(bool on) { GPIOE->BSRR = on ? 1u << (4 + 16) : 1u << 4; }
+
+void spim_start(uint8_t mode, uint8_t br)
+{
+    dma_disable(DMA2_Stream0);
+    dma_disable(DMA2_Stream1);
+    RCC->APB2RSTR |= RCC_APB2RSTR_SPI4RST;
+    (void)RCC->APB2RSTR;
+    RCC->APB2RSTR &= ~RCC_APB2RSTR_SPI4RST;
+    (void)RCC->APB2RSTR;
+
+    DMA2_Stream0->PAR = DMA2_Stream1->PAR = (uint32_t)&SPI4->DR;
+    DMA2_Stream0->FCR = DMA2_Stream1->FCR = 0;
+    DMA2_Stream0->CR = (4u << DMA_SxCR_CHSEL_Pos) | (2u << DMA_SxCR_PL_Pos) | DMA_SxCR_MINC;
+    DMA2_Stream1->CR = (4u << DMA_SxCR_CHSEL_Pos) | (1u << DMA_SxCR_PL_Pos) | DMA_SxCR_MINC |
+                       (1u << DMA_SxCR_DIR_Pos);
+
+    SPI4->CR2 = SPI_CR2_RXDMAEN | SPI_CR2_TXDMAEN;
+    SPI4->CR1 = SPI_CR1_MSTR | SPI_CR1_SSM | SPI_CR1_SSI | ((uint32_t)br << SPI_CR1_BR_Pos) | (mode & 3u);
+    SPI4->CR1 |= SPI_CR1_SPE;           /* SCK takes its idle level */
+    spim_select(false);
+    pin_setup(GPIOE, 2, 2, 5, 1, false, false);
+    pin_setup(GPIOE, 6, 2, 5, 1, false, false);
+    pin_setup(GPIOE, 5, 2, 5, 0, false, true);
+}
+
+void spim_transfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
+{
+    DMA2->LIFCR = 0x3Fu | 0x3Fu << 6;   /* streams 0 and 1 */
+    DMA2_Stream0->M0AR = (uint32_t)rx;
+    DMA2_Stream1->M0AR = (uint32_t)tx;
+    DMA2_Stream0->NDTR = DMA2_Stream1->NDTR = len;
+    __DMB();
+    DMA2_Stream0->CR |= DMA_SxCR_EN;
+    DMA2_Stream1->CR |= DMA_SxCR_EN;
+}
+
+bool spim_busy(void) { return (DMA2_Stream0->CR & DMA_SxCR_EN) || (SPI4->SR & SPI_SR_BSY); }

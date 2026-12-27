@@ -133,6 +133,10 @@ pin GPIO_MOSI      AF21   ;# GPIO_0[29]
 pin GPIO_UART_RX   AF19   ;# GPIO_0[30]
 pin GPIO_UART_TX   AG21   ;# GPIO_0[31]
 pin GPIO_MCU_RST_N AF18   ;# GPIO_0[32]
+pin GPIO_SLV_SCLK  AG20   ;# GPIO_0[33]
+pin GPIO_SLV_MOSI  AG18   ;# GPIO_0[34]
+pin GPIO_SLV_MISO  AJ21   ;# GPIO_0[35]
+pin GPIO_SLV_CS_N  AD20   ;# GPIO_0[25]
 
 # On-board ADC and I2C bus (user manual tables 3-22, 3-13 and 3-17, same pins in the schematic)
 pin ADC_CONVST    AJ4
@@ -145,11 +149,12 @@ pin TD_RESET_N    F6
 
 # Defined levels while the MCU is absent or in reset: UART idle, not in reset. ADC_DOUT is
 # high impedance between conversions.
-foreach port {GPIO_UART_RX GPIO_MCU_RST_N GPIO_MISO ADC_DOUT} {
+foreach port {GPIO_UART_RX GPIO_MCU_RST_N GPIO_MISO ADC_DOUT
+              GPIO_SLV_SCLK GPIO_SLV_MOSI GPIO_SLV_CS_N} {
     set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to $port
 }
 # Moderate drive on the jumper wires, to limit ringing. The board adds 47 ohm in series.
-foreach port {GPIO_SCLK_RX GPIO_SCLK_TX GPIO_MOSI GPIO_UART_TX} {
+foreach port {GPIO_SCLK_RX GPIO_SCLK_TX GPIO_MOSI GPIO_UART_TX GPIO_SLV_MISO} {
     set_instance_assignment -name CURRENT_STRENGTH_NEW 8MA -to $port
 }
 # SPI outputs use the I/O cell registers: short and repeatable clock-to-pad delay

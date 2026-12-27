@@ -7,7 +7,7 @@ OBJCOPY := "$(TOOLCHAIN)objcopy"
 SIZE    := "$(TOOLCHAIN)size"
 
 SRCS := main.c board.c startup.c ../common/pem_link_proto.c ../common/pem_programs.c ../common/pem_eth.c
-HDRS := board.h stage6.inc stage7.inc ../common/pem_eth.h ../common/pem_link_proto.h ../common/pem_programs.h
+HDRS := board.h stage6.inc stage7.inc stage8.inc ../common/pem_eth.h ../common/pem_link_proto.h ../common/pem_programs.h
 CFLAGS := -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
           -std=gnu11 -O3 -flto -g -Wall -Wextra -ffunction-sections -fdata-sections \
           -DSTM32F446xx -isystem cmsis -I../common

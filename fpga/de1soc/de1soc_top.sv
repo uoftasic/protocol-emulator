@@ -11,11 +11,12 @@
 //   LEDR[7:0]       <- uo_out
 //   LEDR[8]         <- design is out of reset
 //   LEDR[9]         <- clock heartbeat, about 1.5 Hz
-//   GPIO_0[26..32]  <-> STM32 (see README.md)
+//   GPIO_0[25..35]  <-> STM32 (see README.md)
 //
 // PHY pins go to devices on the board, so protocol programs talk to real peers:
 //   PHY 6-8, 12     ADC: SCLK, DIN, CONVST/CS_N, DOUT
 //   PHY 0-2         also read PHY 6-8 back: RMII TXD0, TXD1, TX_EN into RXD0, RXD1, CRS_DV
+//   PHY 3-5, 9      SPI slave: SCLK, MOSI, CS_N, MISO, wired to an SPI master in the MCU
 //   PHY 10, 11      I2C bus: SDA, SCL (ADV7180 TV decoder, WM8731 audio codec)
 //   PHY 13, 14      the UART wires to the MCU: TX, RX (shared with the programmer)
 // -----------------------------------------------------------------------------
@@ -42,6 +43,12 @@ module de1soc_top (
     input  wire        GPIO_UART_RX,    // GPIO_0[30]  ui_in[0], from the MCU TX
     output wire        GPIO_UART_TX,    // GPIO_0[31]  uo_out[0], to the MCU RX
     input  wire        GPIO_MCU_RST_N,  // GPIO_0[32]  reset from the MCU, active low
+
+    // SPI slave port: the MCU is the master of a core that runs an SPI slave program
+    input  wire        GPIO_SLV_SCLK,   // GPIO_0[33]  ui_in[5], PHY 3
+    input  wire        GPIO_SLV_MOSI,   // GPIO_0[34]  ui_in[6], PHY 4
+    input  wire        GPIO_SLV_CS_N,   // GPIO_0[25]  ui_in[7], PHY 5
+    output wire        GPIO_SLV_MISO,   // GPIO_0[35]  uo_out[7], PHY 9
 
     // On-board ADC. The user manual lists an AD7928, the schematic an LTC2308 on the same pins.
     output wire        ADC_SCLK,
@@ -74,8 +81,11 @@ module de1soc_top (
     // MISO is NOT synchronized: miso_dly counts clocks from the SCLK falling edge to the
     // sample, so extra flops here would shift the window being measured.
     // PHY 6-8 loop back to PHY 0-2 while SW[2:0] are down, so the RMII programs can run without
-    // an Ethernet PHY. No other program uses PHY 0-2.
-    assign ui_in = {SW[5:3], SW[2:0] | uo_out[6:4], GPIO_MISO, uart_rx_sync[1]};
+    // an Ethernet PHY. No other program uses PHY 0-2. PHY 3-5 are the SPI slave inputs while
+    // SW[5:3] are down.
+    assign ui_in = {SW[5:3] | {GPIO_SLV_CS_N, GPIO_SLV_MOSI, GPIO_SLV_SCLK}, SW[2:0] | uo_out[6:4],
+                    GPIO_MISO, uart_rx_sync[1]};
+    assign GPIO_SLV_MISO = uo_out[7];
 
     // PHY 10-17 (uio). PHY 10 and 11 are real tri-state pads on the I2C bus. PHY 12 and 14
     // are inputs here. The rest are not brought out: a driven pin reads back its own output.
