@@ -21,6 +21,9 @@
 //   PHY 16          high: the MCU is a master on the I2C bus, over the same four wires
 //   PHY 10, 11      I2C bus: SDA, SCL (ADV7180 TV decoder, WM8731 audio codec)
 //   PHY 13, 14      the UART wires to the MCU: TX, RX (shared with the programmer)
+//   PHY 15 and 16   both high: PHY 0-13 go to the Ethernet PHY of the board (RGMII) instead: 0-3 RXD,
+//                   4 RX_CTL, 5 RXC, 6-9 TXD, 11 TX_CTL, 12 TXC, 13 MDC, 10 MDIO. Those pins belong to
+//                   the HPS, which has to lend them: run hps/hps_pins.tcl once after power-up
 //   PHY 17          high: the programmer does not hear the UART wire, so any data may be on it
 // -----------------------------------------------------------------------------
 
@@ -62,7 +65,17 @@ module de1soc_top (
     // On-board I2C bus, with external pull-ups
     inout  wire        FPGA_I2C_SCLK,
     inout  wire        FPGA_I2C_SDAT,
-    output wire        TD_RESET_N       // ADV7180 reset: it answers on I2C only when high
+    output wire        TD_RESET_N,      // ADV7180 reset: it answers on I2C only when high
+
+    // On-board Ethernet PHY, KSZ9021RN with RGMII, on pins of the HPS
+    inout  wire        HPS_ENET_GTX_CLK,
+    inout  wire [3:0]  HPS_ENET_TX_DATA,
+    inout  wire        HPS_ENET_TX_EN,
+    inout  wire        HPS_ENET_RX_CLK,
+    inout  wire [3:0]  HPS_ENET_RX_DATA,
+    inout  wire        HPS_ENET_RX_DV,
+    inout  wire        HPS_ENET_MDC,
+    inout  wire        HPS_ENET_MDIO
 );
 
     wire [7:0] ui_in;
@@ -75,6 +88,27 @@ module de1soc_top (
     // unpowered MCU does not hold the design in reset. pem_system synchronizes rst_n.
     wire rst_n = KEY[0] & GPIO_MCU_RST_N;
 
+    // What the pins are wired to. PHY 15 and 16 are low after reset, so the FPGA drives only the MISO
+    // wire of the SPI port until a program asks for more.
+    wire sel_15     = uio_oe[5] & uio_out[5];
+    wire sel_16     = uio_oe[6] & uio_out[6];
+    wire spi_master = sel_15 & ~sel_16;
+    wire mcu_i2c    = sel_16 & ~sel_15;
+    wire rgmii      = sel_15 & sel_16;
+
+    // The Ethernet pads, by HPS GPIO number. The transmit side is low while it is not in use.
+    wire [27:14] eth_in;
+    wire [27:14] eth_out = {4'd0, rgmii & uio_oe[1] & uio_out[1], 1'b0, rgmii & uio_oe[3] & uio_out[3],
+                            uio_out[0], 1'b0, uo_out[7:4] & {4{rgmii}}, rgmii & uio_oe[2] & uio_out[2]};
+    wire [27:14] eth_oe  = {4'd0, 1'b1, 1'b0, 1'b1, rgmii & uio_oe[0], 1'b0, 5'b11111};
+    hps_loan_io u_eth_pads (
+        .pad ({HPS_ENET_RX_DATA[3:1], HPS_ENET_RX_CLK, HPS_ENET_TX_EN, HPS_ENET_RX_DV, HPS_ENET_MDC,
+               HPS_ENET_MDIO, HPS_ENET_RX_DATA[0], HPS_ENET_TX_DATA, HPS_ENET_GTX_CLK}),
+        .out (eth_out),
+        .oe  (eth_oe),
+        .in  (eth_in)
+    );
+
     // The UART wire is not synchronized here: pem_system and the GPIO mapping table do that.
 
     // MISO is NOT synchronized: miso_dly counts clocks from the SCLK falling edge to the
@@ -82,30 +116,29 @@ module de1soc_top (
     // PHY 6-8 loop back to PHY 0-2 while SW[2:0] are down, so the RMII programs can run without
     // an Ethernet PHY. No other program uses PHY 0-2. PHY 3-5 are the SPI slave inputs while
     // SW[5:3] are down.
-    assign ui_in = {SW[5:3] | {GPIO_SPI_CS_N, GPIO_SPI_MOSI, GPIO_SPI_SCLK}, SW[2:0] | uo_out[6:4],
+    assign ui_in = {rgmii ? {eth_in[24], eth_in[22], eth_in[27:25], eth_in[19]} :
+                    {SW[5:3] | {GPIO_SPI_CS_N, GPIO_SPI_MOSI, GPIO_SPI_SCLK}, SW[2:0] | uo_out[6:4]},
                     GPIO_MISO, GPIO_UART_RX | (uio_oe[7] & uio_out[7])};
 
-    // PHY 15 is low after reset, so the FPGA drives only MISO until a program asks for more.
-    wire spi_master = uio_oe[5] & uio_out[5];
     // PHY 16 high: the pads of the I2C bus are open-drain outputs for the MCU too. A low level on
     // the SCLK or MOSI wire pulls SCL or SDA low. The levels of SCL and SDA go back on the CS_N and
     // MISO wires. So the MCU can address an I2C slave program, and the devices on the board.
-    wire mcu_i2c = uio_oe[6] & uio_out[6] & ~spi_master;
     assign GPIO_SPI_SCLK = spi_master ? uo_out[4] : 1'bz;
     assign GPIO_SPI_MOSI = spi_master ? uo_out[5] : 1'bz;
     assign GPIO_SPI_CS_N = spi_master ? uo_out[6] : mcu_i2c ? FPGA_I2C_SCLK : 1'bz;
-    assign GPIO_SPI_MISO = spi_master ? 1'bz : mcu_i2c ? FPGA_I2C_SDAT : uo_out[7];
+    assign GPIO_SPI_MISO = spi_master | rgmii ? 1'bz : mcu_i2c ? FPGA_I2C_SDAT : uo_out[7];
 
     // PHY 10-17 (uio). PHY 10 and 11 are real tri-state pads on the I2C bus. PHY 12 and 14
     // are inputs here. The rest are not brought out: a driven pin reads back its own output.
-    assign FPGA_I2C_SDAT = mcu_i2c & ~GPIO_SPI_MOSI ? 1'b0 : uio_oe[0] ? uio_out[0] : 1'bz;
-    assign FPGA_I2C_SCLK = mcu_i2c & ~GPIO_SPI_SCLK ? 1'b0 : uio_oe[1] ? uio_out[1] : 1'bz;
+    assign FPGA_I2C_SDAT = mcu_i2c & ~GPIO_SPI_MOSI ? 1'b0 : uio_oe[0] & ~rgmii ? uio_out[0] : 1'bz;
+    assign FPGA_I2C_SCLK = mcu_i2c & ~GPIO_SPI_SCLK ? 1'b0 : uio_oe[1] & ~rgmii ? uio_out[1] : 1'bz;
     assign uio_in = {uio_out[7:5] & uio_oe[7:5], GPIO_UART_RX, uio_out[3] & uio_oe[3],
-                     spi_master ? GPIO_SPI_MISO : ADC_DOUT, FPGA_I2C_SCLK, FPGA_I2C_SDAT};
+                     spi_master ? GPIO_SPI_MISO : ADC_DOUT, FPGA_I2C_SCLK,
+                     rgmii ? eth_in[20] : FPGA_I2C_SDAT};
 
-    assign ADC_SCLK   = uo_out[4];
-    assign ADC_DIN    = uo_out[5];
-    assign ADC_CONVST = uo_out[6];
+    assign ADC_SCLK   = uo_out[4] & ~rgmii;
+    assign ADC_DIN    = uo_out[5] & ~rgmii;
+    assign ADC_CONVST = uo_out[6] & ~rgmii;
     assign TD_RESET_N = 1'b1;
 
     tt_um_uoftasic_protocol_emulator u_chip (
@@ -121,7 +154,7 @@ module de1soc_top (
 
     // The programmer's TX and PHY 13 share the wire to the MCU. Both idle high, and PHY 13
     // has no effect until a program enables it, so the programmer works as before.
-    assign GPIO_UART_TX = uo_out[0] & (uio_out[3] | ~uio_oe[3]);
+    assign GPIO_UART_TX = uo_out[0] & (uio_out[3] | ~uio_oe[3] | rgmii);
     assign GPIO_SCLK_RX = uo_out[1];
     assign GPIO_SCLK_TX = uo_out[2];
     assign GPIO_MOSI    = uo_out[3];

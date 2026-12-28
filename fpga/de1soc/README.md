@@ -8,7 +8,9 @@ PLL, so the UART stays at 115200 baud. An STM32 NUCLEO-F446ZE plays the MCU.
 | ---- | ------- |
 | `de1soc_top.sv` | Wrapper: pins, reset, LEDs |
 | `de1soc_top.sdc` | 50 MHz clock, SPI pin budgets, false paths |
+| `hps_loan_io.sv` | The pins of the on-board Ethernet PHY, through the loan I/O of the HPS |
 | `create_project.tcl` | Creates the Quartus project in `build/` from `info.yaml` |
+| `hps/hps_pins.tcl` | Makes the HPS lend those pins, over JTAG. `dap.tcl` and `iocsr.tcl` belong to it |
 
 ## Board controls
 
@@ -80,11 +82,37 @@ Core programs can reach real devices without extra wires. Pins are from the user
 | 15, 16 | Use of the four SPI wires, see above | |
 | 17 | High: the programmer does not hear its RX wire | |
 | 0, 1, 2 | Read PHY 6, 7, 8 back: RMII loopback. Needs `SW[2:0]` down | |
+| 0 to 13, with PHY 15 and 16 high | The Ethernet PHY instead of all of the above, see below | |
 
 The user manual names the ADC AD7928, the schematic LTC2308. The board used here has an LTC2308.
 PHY 13 shares its wire with the programmer's TX. While PHY 17 is low the MCU must not send the bytes
 0x01 to 0x03 to PHY 14 as data, or anything at another baud rate: the programmer hears it too and may
 take it as a command.
+
+## The Ethernet port
+
+The RJ45 of the board belongs to a KSZ9021RN PHY with RGMII, on pins of the HPS. With **PHY 15 and 16
+both high** the wrapper connects the chip to it:
+
+| PHY | Signal | FPGA pin |
+| --- | ------ | -------- |
+| 0, 1, 2, 3 | RXD0 to 3 | A21, B20, B18, D21 |
+| 4, 5 | RX_CTL, RXC | K17, G20 |
+| 6, 7, 8, 9 | TXD0 to 3 | F20, J19, F21, F19 |
+| 11, 12 | TX_CTL, TXC | A20, H19 |
+| 13, 10 | MDC, MDIO (address 1) | B21, E21 |
+
+The FPGA reaches these pins only when the HPS lends them. Run this **once after each power-up**, before
+or after programming the FPGA:
+
+```powershell
+quartus_stp -t hps/hps_pins.tcl
+```
+
+It needs no SD card and no software on the ARM. It writes registers of the HPS over its debug port on
+the same USB cable: it holds both CPUs in reset, loads the I/O configuration that Quartus made for the
+pins, and selects loan I/O. Nothing is stored, so a power cycle undoes it. **Do not use it while Linux
+is running from an SD card.** The wrapper works without it, except for this port.
 
 ## Build and program
 
@@ -103,7 +131,7 @@ Quartus 18.1 rejects a few constructs in `gpio_mapping_table.sv`, `pem_core_arra
 and `uart-controller.sv`. `create_project.tcl` rewrites them in the copy it compiles,
 `build/rtl`, and stops if a rewrite no longer matches the source. `src/` is not changed.
 
-Result at 50 MHz: 3,530 ALMs (11 %), worst setup slack +0.100 ns (slow model, 85 C).
+Result at 50 MHz: 3,562 ALMs (11 %), worst setup slack +0.505 ns (slow model, 85 C).
 
 The wrapper adds no synchronizer to the UART RX, so the one in `pem_system` is tested here as in the
 ASIC.

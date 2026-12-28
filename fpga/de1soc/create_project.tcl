@@ -92,6 +92,7 @@ set_global_assignment -name NUM_PARALLEL_PROCESSORS 4
 set_global_assignment -name RESERVE_ALL_UNUSED_PINS_WEAK_PULLUP "AS INPUT TRI-STATED"
 
 set_global_assignment -name SYSTEMVERILOG_FILE ../de1soc_top.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../hps_loan_io.sv
 foreach name $sources {
     set path rtl/$name
     if {[file extension $name] eq ".sv"} {
@@ -146,6 +147,32 @@ pin ADC_SCLK      AK2
 pin FPGA_I2C_SCLK J12
 pin FPGA_I2C_SDAT K12
 pin TD_RESET_N    F6
+
+# On-board Ethernet PHY on HPS_GPIO14 to 27 (user manual and schematic). The fabric reaches these pins
+# only through the loan I/O of the HPS, which has its own names for the pads.
+set gpio 14
+foreach {port loc pad} {
+    HPS_ENET_GTX_CLK      H19 P19A0T
+    HPS_ENET_TX_DATA\[0\] F20 P19B0T
+    HPS_ENET_TX_DATA\[1\] J19 P19A1T
+    HPS_ENET_TX_DATA\[2\] F21 P19B1T
+    HPS_ENET_TX_DATA\[3\] F19 P20A0T
+    HPS_ENET_RX_DATA\[0\] A21 P20B0T
+    HPS_ENET_MDIO         E21 P20A1T
+    HPS_ENET_MDC          B21 P20B1T
+    HPS_ENET_RX_DV        K17 P21A0T
+    HPS_ENET_TX_EN        A20 P21B0T
+    HPS_ENET_RX_CLK       G20 P21A1T
+    HPS_ENET_RX_DATA\[1\] B20 P21B1T
+    HPS_ENET_RX_DATA\[2\] B18 P22A0T
+    HPS_ENET_RX_DATA\[3\] D21 P22B0T
+} {
+    pin $port $loc
+    set_instance_assignment -name HPS_LOCATION PIN_$pad -entity hps_loan_border -to "pad\[$gpio\]"
+    incr gpio
+}
+set_instance_assignment -name HPS_PARTITION ON -entity hps_loan_border
+set_instance_assignment -name HPS_LOCATION HPSPERIPHERALGPIO_X87_Y74_N111 -entity hps_loan_border -to gpio_inst
 
 # Defined levels while the MCU is absent or in reset: UART idle, not in reset. ADC_DOUT is
 # high impedance between conversions.

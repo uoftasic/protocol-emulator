@@ -13,6 +13,8 @@
 #define PULL(d)             OP(4, d, 0xA0)
 #define MOV(dst, src, d)    OP(5, d, (dst) << 5 | (src))
 #define SET(dst, v, d)      OP(7, d, (dst) << 5 | (v))
+#define WAIT_FLAG(n, d)     OP(1, d, 0xC0 | (n))    /* wait for sync flag n, and clear it */
+#define SET_FLAG(n, d)      OP(6, d, (n))
 
 enum { ALWAYS = 0, X_ZERO = 1, X_DEC = 2, Y_ZERO = 3, Y_DEC = 4, X_NE_Y = 5, PIN = 6,
        OSR_LEFT = 7 };                                              /* JMP conditions */
@@ -390,6 +392,76 @@ const pem_program_t pem_prog_mdio = {
     .name = "MDIO", .words = mdio_words, .len = 2, .shift_ctrl = 0xC,
     .clkdiv = 0x0080, .pin_ctrl = 0x0101, .pin_out = 0, .pin_dir = 0x2,
     .num_pins = 2, .pins = {{10, 0}, {9, 1}},
+};
+
+const pem_program_t pem_prog_rgmii_mdio = {
+    .name = "MDIO (RGMII)", .words = mdio_words, .len = 2, .shift_ctrl = 0xC,
+    .clkdiv = 0x0080, .pin_ctrl = 0x0101, .pin_out = 0, .pin_dir = 0x2,
+    .num_pins = 2, .pins = {{10, 0}, {13, 1}},
+};
+
+/* ---- RGMII at 10 Mbit/s ----
+ * A nibble lasts one period of a 2.5 MHz clock: 20 clocks, 10 cycles. TX_CTL and RX_CTL are
+ * enable and data valid on both edges, as long as there is no error to signal.
+ *
+ * TXC runs all the time. The flag comes one cycle after the falling edge; TX changes its pins
+ * about two cycles later, in the middle of the low half, so they are stable at both edges. */
+static const uint16_t rgmii_txc_words[] = {
+    SET(PINS, 0, 0),
+    SET_FLAG(0, 3),
+    SET(PINS, 1, 4),
+};
+
+const pem_program_t pem_prog_rgmii_txc = {
+    .name = "RGMII TXC", .words = rgmii_txc_words, .len = 3, .clkdiv = 0x0010, .pin_out = 0, .pin_dir = 1,
+    .num_pins = 1, .pins = {{12, 0}},
+};
+
+/* TX: VIO0-3 TXD, VIO4 TX_CTL. Frames start with their byte count minus 1, as for RMII. Every
+ * path between two OUT instructions to the pins takes 10 cycles. */
+static const uint16_t rgmii_tx_words[] = {
+    OUT(X, 8, 0),               /* 0: wait for a frame */
+    SET(Y, 4, 0),
+    WAIT_FLAG(0, 0),            /*    an old flag */
+    WAIT_FLAG(0, 0),            /*    this period of TXC */
+    SET(PINS, 0x15, 27),        /* 4: preamble: 5 * 29 + 5 cycles = 15 nibbles 5 */
+    JMP(Y_DEC, 4, 0),
+    OUT(Y, 8, 4),
+    SET(PINS, 0x1D, 9),         /*    D ends the start frame delimiter */
+    OUT(PINS, 4, 8),            /* 8: low nibble of a byte */
+    JMP(X_DEC, 15, 0),
+    OUT(PINS, 4, 8),            /*    X was 0 and is 255 now: high nibble */
+    JMP(Y_DEC, 8, 0),
+    SET(PINS, 0, 0),            /*    that was the last byte: TX_CTL low */
+    JMP(X_DEC, 13, 0),          /* 13: 256 cycles, longer than the 9.6 us gap */
+    JMP(ALWAYS, 0, 0),
+    OUT(PINS, 4, 9),            /* 15: high nibble, then to 8 */
+};
+
+const pem_program_t pem_prog_rgmii_tx = {
+    .name = "RGMII TX", .words = rgmii_tx_words, .len = 16, .wrap_to = 8, .shift_ctrl = 0x5,
+    .clkdiv = 0x0010, .pin_out = 0, .pin_dir = 0x1F,
+    .num_pins = 5, .pins = {{6, 0}, {7, 1}, {8, 2}, {9, 3}, {11, 4}},
+};
+
+/* RX: VIO0-3 RXD, VIO4 RX_CTL, VIO5 RXC. Nibbles are taken in the high half of RXC. RXD3 is first
+ * high in the last nibble of the start frame delimiter, with or without a preamble. Without a
+ * frame RXD carries the link state, so RX_CTL is waited for first. */
+static const uint16_t rgmii_rx_words[] = {
+    WAIT_PIN(1, 4, 1),          /* 0: */
+    WAIT_PIN(1, 3, 1),          /*    start frame delimiter, RXC high */
+    WAIT_PIN(0, 5, 0),          /* 2: */
+    WAIT_PIN(1, 5, 0),
+    IN(PINS, 4, 0),
+    JMP(PIN, 2, 0),
+    MOV(ISR, NUL, 0),           /*    end of frame: drop the nibble that was not one */
+    JMP(ALWAYS, 0, 0),
+};
+
+const pem_program_t pem_prog_rgmii_rx = {
+    .name = "RGMII RX", .words = rgmii_rx_words, .len = 8, .shift_ctrl = 0xA,
+    .clkdiv = 0x0010, .pin_ctrl = 0x0040,
+    .num_pins = 6, .pins = {{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}},
 };
 
 /* ---- Loader ---- */

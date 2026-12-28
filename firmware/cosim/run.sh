@@ -11,14 +11,15 @@ trap 'rm -rf "$work"' EXIT
 
 gcc -std=gnu99 -Wall -Wextra -O2 -shared -fPIC -I"$here/../common" \
     -o "$work/libpem.so" "$here/cosim_shim.c" "$here/../common/pem_link_proto.c" \
-    "$here/../common/pem_programs.c" "$here/../common/pem_eth.c" || exit 1
+    "$here/../common/pem_programs.c" "$here/../common/pem_eth.c" "$here/../common/pem_net.c" || exit 1
 sources=$(sed -n '/source_files:/,/^# The pinout/s/^ *- *"\([^"]*\)".*/\1/p' "$root/info.yaml" | tr -d '\r' | sed "s|^|$rtl/|")
 
 scenario() {    # name, bench (tb_*.v), Verilog parameter, then VAR=value settings
     local name=$1 bench=$2 param=$3
     shift 3
     local wrapper=
-    [[ $bench = board || $bench = spi_master || $bench = i2c_slave ]] && wrapper=$root/fpga/de1soc/de1soc_top.sv
+    [[ $bench = board || $bench = spi_master || $bench = i2c_slave || $name = *_board ]] &&
+        wrapper="-DBOARD $root/fpga/de1soc/de1soc_top.sv $here/hps_loan_io_model.v"
     mkdir "$work/$name"
     iverilog -g2012 -s "tb_$bench" -P"tb_$bench.$param" -o "$work/$name/sim.vvp" \
         $sources $wrapper "$here/tb_$bench.v" > "$work/$name.log" 2>&1 || {
@@ -30,21 +31,26 @@ scenario() {    # name, bench (tb_*.v), Verilog parameter, then VAR=value settin
         >> "$work/$name.log" 2>&1
     local result=FAIL
     grep -q 'TESTS=1 PASS=1 FAIL=0' "$work/$name.log" && result=PASS
-    echo "$result $name: $(grep -oE '(SCLK /|BOARD |RMII |SPI (slave|master) |I2C slave ).*' "$work/$name.log" | tail -1)"
+    echo "$result $name: $(grep -oE '(SCLK /|BOARD |RG?MII |SPI (slave|master) |I2C slave ).*' "$work/$name.log" | tail -1)"
     [ $result = PASS ] || { grep -E 'Error|error|assert' "$work/$name.log" | tail -8; return 1; }
 }
 
 pids=()
 filter=("$@")
-run() {
+start() {       # scenario name, then the command to run for it
     local f
     for f in "${filter[@]:-}"; do
         if [[ $1 == "$f"* ]]; then
-            scenario "$@" &
+            "${@:2}" &
             pids+=($!)
             return
         fi
     done
+}
+run() { start "$1" scenario "$@"; }
+net() {
+    local out
+    out=$(python3 "$here/test_net.py" "$work/libpem.so" 2>&1) && echo "PASS net: $out" || { echo "FAIL net: $out"; return 1; }
 }
 # Link and protocol layer with the echo program
 run one_sm_div8   cosim MISO_DELAY_NS=22 SCLK_SEL=1 MISO_DLY=2 SMS=1  BYTES=700
@@ -76,6 +82,17 @@ run board_uart_wrong_peer board ADC_AD7928=0 COMBO=uart SKEW=8 EXPECT=fail
 run rmii_tx     rmii MISO_DELAY_NS=22 SCENARIO=tx
 run rmii_rx     rmii MISO_DELAY_NS=22 SCENARIO=rx
 run rmii_duplex rmii MISO_DELAY_NS=22 SCENARIO=duplex
+# The same over RGMII. The receive clock is the PHY's: exact, 200 ppm off, and with skewed data
+run rgmii_tx      rgmii RXD_SKEW_PS=500 SCENARIO=tx
+run rgmii_rx      rgmii RXD_SKEW_PS=500 SCENARIO=rx
+run rgmii_rx_fast rgmii RXC_PERIOD_PS=399920 SCENARIO=rx
+run rgmii_rx_slow rgmii RXC_PERIOD_PS=400080 SCENARIO=rx
+run rgmii_rx_skew rgmii RXD_SKEW_PS=-15000 SCENARIO=rx
+run rgmii_duplex  rgmii RXC_PERIOD_PS=399920 SCENARIO=duplex
+# and on the FPGA wrapper, through the pads of the Ethernet PHY
+run rgmii_duplex_board rgmii RXC_PERIOD_PS=399920 SCENARIO=duplex
+# The answers of the network host in the firmware, without a simulator
+start net net
 # SPI slave with an external master
 for mode in 0 1 2 3; do
     run spi_slave_mode$mode spi_slave MISO_DELAY_NS=22 MODE=$mode HALF_PS=${HALF_PS:-119900}

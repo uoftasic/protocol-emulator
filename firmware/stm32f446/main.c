@@ -12,6 +12,7 @@
  *   9  a core as SPI master of this MCU, on the same wires; m: 6 s per line
  *   i  a core as I2C slave of this MCU, on the I2C bus of the FPGA board; j: 6 s per line
  *   u  UART programs from 9600 baud to 2.5 Mbaud; v: 6 s per line
+ *   n  the Ethernet port of the FPGA board: answers ARP, ping and UDP echo until a key (net_test.ps1)
  *   l  60 s soak at /4 with the best miso_dly of the last sweep (3 if there was none)
  *   b  what limits the echo rate: CPU speed and link settings
  *   a  2 to 9, i and u
@@ -37,6 +38,7 @@ static uint32_t mosi_rd;        /* next mosi_ring index to parse */
 static uint32_t last_poll, max_poll_gap;    /* cycles; a gap over one lap loses data */
 static int checks_failed;
 static void (*background)(void);    /* extra work for link_poll(), must not wait */
+static void (*idle_poll)(void);     /* called by link_poll() while the link layer is not running */
 static uint8_t best_dly = 3;
 static uint16_t tx_cfg = PEM_LINK_TX_CFG_RESET, sm_cfg = PEM_LINK_SM_CFG_RESET;  /* used by stress() */
 static struct {
@@ -143,6 +145,8 @@ static void chip_reset(void)
 static void link_poll(void)
 {
     static bool busy;   /* callbacks may print, and print() polls */
+    if (!link_running && idle_poll)
+        idle_poll();
     if (!link_running || busy)
         return;
     busy = true;
@@ -491,6 +495,7 @@ static void soak(void)
 #include "stage9.inc"
 #include "stage10.inc"
 #include "stage11.inc"
+#include "stage12.inc"
 
 /* What limits the echo rate? The same load with the CPU at full and half speed, and with
  * larger MOSI records and fewer ACKs. */
@@ -532,7 +537,7 @@ int main(void)
     board_init();
     leds(false, true, false);
     chip_reset();
-    print("\nPEm bring-up firmware. Commands: 2 3 4 5 6 7 8 9 i u b l e s m j v a r\n");
+    print("\nPEm bring-up firmware. Commands: 2 3 4 5 6 7 8 9 i u n b l e s m j v a r\n");
 
     for (;;) {
         int c = console_getc();
@@ -558,6 +563,7 @@ int main(void)
         case 'j': stage10(6000); break;
         case 'u': stage11(1000); break;
         case 'v': stage11(6000); break;
+        case 'n': stage12(); break;
         case 'a': stage2(); stage3(); stage4(); stage5(); stage6(); stage7(2000); stage8(1000); stage9(1000);
             stage10(1000); stage11(1000); break;
         case 'r': chip_reset(); print("chip reset\n"); break;

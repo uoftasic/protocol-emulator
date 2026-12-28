@@ -8,8 +8,9 @@ the reference for the MCU behaviour.
 | Path | Content |
 | ---- | ------- |
 | `common/pem_link_proto.[ch]` | Protocol layer in plain C: records, MISO ring, MOSI parser, credit, NACK resend, watchdog |
-| `common/pem_programs.[ch]` | Core programs (UART, SPI and I2C master and slave, RMII, MDIO) and their loader |
+| `common/pem_programs.[ch]` | Core programs (UART, SPI and I2C master and slave, RMII, RGMII, MDIO) and their loader |
 | `common/pem_eth.[ch]` | Ethernet frames to link bytes and back: FCS, padding, framing; MDIO accesses |
+| `common/pem_net.[ch]` | Answers to ARP, ping and UDP echo requests |
 | `common/test_pem_link_proto.c` | PC unit test against a byte-level model of the PEm side |
 | `cosim/` | The protocol layer against the chip RTL |
 | `stm32f446/` | Bare-metal firmware (CMSIS headers only) with the bring-up tests |
@@ -36,7 +37,8 @@ RTL_DIR=$PWD/fpga/de1soc/build/rtl bash firmware/cosim/run.sh   # the copy Quart
 It covers one and four SMs at /4 and /8, SEQ wrap, injected gaps, slow servicing, and a
 setting that must fail (`miso_dly` 1 with a 22 ns MCU delay). The `board_*` scenarios run the
 protocol programs inside the FPGA wrapper, with models of the ADC and of an I2C device that
-check bus timing. The `rmii_*` scenarios run the Ethernet programs against a PHY model.
+check bus timing. The `rmii_*` and `rgmii_*` scenarios run the Ethernet programs against PHY models,
+one of them inside the FPGA wrapper. `net` checks `pem_net.c` without a simulator.
 The `spi_slave_*`
 scenarios clock the chip from an external SPI master, and in the `spi_master_*` scenarios the chip
 clocks an external slave that checks bus timing. The `i2c_slave_*` scenarios have an external I2C
@@ -54,6 +56,7 @@ gmake               # build/firmware.bin
 ./flash.ps1         # copies the image to the ST-LINK drive, no driver needed
 ./run.ps1 a -Seconds 400   # everything: 2 ... 9, i (I2C slave), u (UART rates)
 ./run.ps1 l -Seconds 75    # one command. Longer runs: l (60 s soak), e (Ethernet), s (SPI slave), m (SPI master), j (I2C slave), v (UART)
+./net_test.ps1             # the Ethernet port, with a cable to this PC
 ```
 
 ## How the link is driven
@@ -77,7 +80,8 @@ The cores share 32 instruction words, so only some programs fit at once:
 | UART TX, UART RX, SPI master for the ADC | 0, 1, 2 | 20 | USART2 of the STM32; LTC2308 ADC on the DE1-SoC |
 | UART TX, UART RX, I2C master | 0, 1, 3 | 31 | USART2 of the STM32; ADV7180 and WM8731 on the DE1-SoC |
 | UART TX, UART RX, I2C master with stretching | 0, 1, 3 | 19 | The same, and the STM32 holding SCL |
-| RMII TX, RMII RX, MDIO | 0, 1, 2 | 28 | RMII loopback in the FPGA; no Ethernet PHY yet |
+| RMII TX, RMII RX, MDIO | 0, 1, 2 | 28 | RMII loopback in the FPGA |
+| RGMII TX, RGMII RX, MDIO, TXC | 0, 1, 2, 3 | 29 | KSZ9021RN Ethernet PHY on the DE1-SoC |
 | I2C slave | any one | 32 | The STM32 as I2C master |
 
 The SPI master for the ADC runs at 3.1 MHz (mode 0, 16-bit frames).
@@ -225,13 +229,41 @@ What is tested, and what is not:
 | Simulation, both ways with MDIO polling | No error; TX FIFO at least 4 of 8, RX FIFO at most 7 of 8 |
 | Boards, loopback in the FPGA, 3 minutes (`run.ps1 e`) | 987,359 frames, none lost or wrong, line 98 to 99 % used |
 | Boards, CPU at 90 MHz instead of 180 | Still 99 % with large frames, 87 to 90 % with 60-byte frames |
-| A real PHY, cable and link partner | **Not tested**: needs hardware |
+| A real RMII PHY | **Not tested**: neither board has one. The PHY of the DE1-SoC has RGMII, see below |
 
-Neither board has a usable PHY: the Ethernet port of the DE1-SoC is RGMII and wired to the HPS,
-and the NUCLEO-F446ZE has no Ethernet. A LAN8720A module fits. By its schematic, the Waveshare
-LAN8720 ETH Board has a 50 MHz oscillator with an output on the header, an MDIO pull-up and PHY
-address 1. It needs 9 signals plus 3.3 V and ground. The wrapper then has to take the chip clock
-from the module, and the other end has to support 10BASE-T full duplex.
+## Ethernet over RGMII
+
+The same frames and link bytes, with 4 bits per period of a 2.5 MHz clock. **10 Mbit/s full duplex
+only**: gigabit needs 125 MHz, and 100 Mbit/s is out of reach for the same reasons as above.
+
+| Part | Does |
+| ---- | ---- |
+| RGMII TXC, 3 words | 2.5 MHz transmit clock. Sync flag 0 keeps TX in step with it |
+| RGMII TX, 16 words | Preamble, SFD, nibbles, TX_CTL, 10.8 us frame gap. TXD changes 100 ns before the rising edge |
+| RGMII RX, 8 words | Finds the SFD, takes a nibble in each period of RXC, ends at the loss of RX_CTL |
+| MDIO, 2 words | PHY registers, 312 kHz |
+
+- **The PHY needs no common clock with the chip**: TXC comes from the chip and RXC from the PHY. This
+  is the advantage over RMII. The price is the fourth core.
+- The PHY must be told to offer only 10BASE-T full duplex, before RX is started.
+- The board side needs `hps_pins.tcl` after each power-up, see
+  [fpga/de1soc/README.md](../fpga/de1soc/README.md#the-ethernet-port).
+
+Command `n` sets up the PHY and answers ARP, ping and UDP echo at 169.254.77.2 until a key is pressed.
+With a cable from the RJ45 of the DE1-SoC to a free port of the PC, `net_test.ps1` runs the PC side:
+
+```powershell
+quartus_stp -t ../../fpga/de1soc/hps/hps_pins.tcl
+./net_test.ps1
+```
+
+| Test | Result |
+| ---- | ------ |
+| Simulation, TX: 14 to 1514 bytes, against a PHY model | Bytes, FCS and gaps correct; TXD set-up and hold 100 ns |
+| Simulation, RX: PHY clock exact and 200 ppm off, data 15 ns early, missing preamble, short gaps, broken frames | Good frames received, broken ones dropped |
+| Simulation, both ways with MDIO polling, also inside the FPGA wrapper | No error; TX FIFO at least 4 of 8, RX FIFO at most 7 of 8 |
+| DE1-SoC, MDIO from the FPGA through the loaned pins, without the chip | KSZ9021RN identified: 0x0022, 0x1611 |
+| Boards, chip, PHY, cable and PC | **Not tested yet** |
 
 ## Results on the boards
 

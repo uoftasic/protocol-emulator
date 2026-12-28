@@ -127,7 +127,8 @@ static void write_csr(uint8_t addr, uint16_t value)
 
 /* prog: 0 UART TX, 1 UART RX, 2 SPI, 3 I2C, 4 RMII TX, 5 RMII RX, 6 MDIO,
  * 7 to 10 SPI slave mode 0 to 3, 11 SPI slave with CS_N,
- * 12 to 15 SPI master mode 0 to 3, 16 I2C at 400 kHz, 17 I2C with stretching, 18 output pins.
+ * 12 to 15 SPI master mode 0 to 3, 16 I2C at 400 kHz, 17 I2C with stretching, 18 output pins,
+ * 19 RGMII TX, 20 RGMII RX, 21 MDIO for RGMII, 22 RGMII TXC.
  * clkdiv 0 keeps the one of the program. Returns the next free address, 0 if full. */
 uint32_t cs_load_div(int prog, uint8_t core, uint8_t at, uint16_t clkdiv)
 {
@@ -140,7 +141,9 @@ uint32_t cs_load_div(int prog, uint8_t core, uint8_t at, uint16_t clkdiv)
                                                  &pem_prog_spi_master[0], &pem_prog_spi_master[1],
                                                  &pem_prog_spi_master[2], &pem_prog_spi_master[3],
                                                  &pem_prog_i2c_400k, &pem_prog_i2c_od,
-                                                 &pem_prog_pins_out};
+                                                 &pem_prog_pins_out, &pem_prog_rgmii_tx,
+                                                 &pem_prog_rgmii_rx, &pem_prog_rgmii_mdio,
+                                                 &pem_prog_rgmii_txc};
     pem_program_t p = *progs[prog];
     if (clkdiv)
         p.clkdiv = clkdiv;

@@ -1,6 +1,6 @@
 /* ---- Stage 7: 10 Mbit/s Ethernet frames over the RMII programs. Included by main.c. ----
  *
- * There is no Ethernet PHY yet: the FPGA wrapper loops TXD and TX_EN back to RXD and CRS_DV
+ * There is no RMII PHY: the FPGA wrapper loops TXD and TX_EN back to RXD and CRS_DV
  * (SW[2:0] down). Every frame goes MCU -> link -> RMII TX -> RMII RX -> link -> MCU, in both
  * directions at once and back to back, which is the full load of a full-duplex port. */
 
@@ -36,11 +36,9 @@ static bool eth_room(void)
     return (int32_t)(eth_tx.wr - eth_tx.rd) + (int32_t)(PEM_ETH_MAX_STREAM + ETH_GUARD) <= (int32_t)MISO_RING_SIZE;
 }
 
-/* Only after eth_room() */
-static void eth_send(const uint8_t *frame, uint32_t len)
+/* Link bytes into the MISO ring. Only after eth_room() */
+static void eth_put(const uint8_t *stream, uint32_t n)
 {
-    static uint8_t stream[PEM_ETH_MAX_STREAM];
-    uint32_t n = pem_eth_build_tx(stream, SM_RMII_TX, &eth_tx.seq, frame, len);
     eth_tx_update();
     if ((int32_t)(eth_tx.wr - eth_tx.rd) < (int32_t)ETH_GUARD) {
         eth_tx.starved++;
@@ -58,6 +56,13 @@ static void eth_send(const uint8_t *frame, uint32_t len)
     if ((int32_t)(eth_tx.wr - eth_tx.rd) <= 0)
         eth_tx.late++;
     eth_tx.wr += n;
+}
+
+/* Only after eth_room() */
+static void eth_send(const uint8_t *frame, uint32_t len)
+{
+    static uint8_t stream[PEM_ETH_MAX_STREAM];
+    eth_put(stream, (uint32_t)pem_eth_build_tx(stream, SM_RMII_TX, &eth_tx.seq, frame, len));
 }
 
 /* size 0: 60 to 1514 bytes, mixed */

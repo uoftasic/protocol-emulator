@@ -12,7 +12,7 @@
 #include <stdint.h>
 
 #define PEM_IMEM_WORDS 32u
-#define PEM_PROG_MAX_PINS 4u
+#define PEM_PROG_MAX_PINS 6u
 
 typedef struct {
     const char *name;
@@ -115,5 +115,14 @@ void pem_i2c_slave_record(pem_i2c_slave_t *s, const uint8_t *data, uint8_t len, 
 extern const pem_program_t pem_prog_rmii_tx;    /* PHY 6 TXD0, 7 TXD1, 8 TX_EN */
 extern const pem_program_t pem_prog_rmii_rx;    /* PHY 0 RXD0, 1 RXD1, 2 CRS_DV */
 extern const pem_program_t pem_prog_mdio;       /* PHY 9 MDC, 10 MDIO (needs a pull-up) */
+
+/* The same over RGMII in its 10 Mbit/s mode: 4 bits per 2.5 MHz clock. 29 words, all four cores.
+ * The chip makes TXC and takes RXC from the PHY, so the two need no common clock. Load and start
+ * pem_prog_rgmii_txc before TX: it sets sync flag 0, which starts the frames in step with TXC.
+ * Link bytes are the same as for RMII. */
+extern const pem_program_t pem_prog_rgmii_tx;   /* PHY 6-9 TXD0-3, 11 TX_CTL */
+extern const pem_program_t pem_prog_rgmii_rx;   /* PHY 0-3 RXD0-3, 4 RX_CTL, 5 RXC */
+extern const pem_program_t pem_prog_rgmii_txc;  /* PHY 12 TXC */
+extern const pem_program_t pem_prog_rgmii_mdio; /* PHY 13 MDC, 10 MDIO (needs a pull-up) */
 
 #endif

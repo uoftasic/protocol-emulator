@@ -30,3 +30,7 @@ set_output_delay -clock CLOCK_50 -min 0.0 [get_ports {GPIO_SPI_*}]
 # table, and every bit phase is at least 8 clocks long.
 set_false_path -from [get_ports {ADC_DOUT FPGA_I2C_SCLK FPGA_I2C_SDAT}]
 set_false_path -to   [get_ports {ADC_SCLK ADC_DIN ADC_CONVST FPGA_I2C_SCLK FPGA_I2C_SDAT TD_RESET_N}]
+# RGMII at 2.5 MHz: the programs leave 100 ns of setup and hold, far more than any skew between these
+# paths. The inputs go to the two-flop synchronizers in the GPIO mapping table.
+set_false_path -from [get_ports {HPS_ENET_*}]
+set_false_path -to   [get_ports {HPS_ENET_*}]
