@@ -55,7 +55,7 @@ Both directions use a standard valid/ready handshake, one byte per transfer, no 
 
 ### 2.5 CSR side — configuration inputs
 
-CSR addresses and register packing are not defined yet; only signal semantics are. Defaults listed are the expected CSR reset values.
+The CSR registers that drive these ports are in `pem_link_csr` (`pem_link_csr.sv`, a sibling of `pem_link`, instantiated by L1). It implements the Link CSR layout at 0x60–0x6F given in `L2_PEM_ENGINE.md`, "Link CSR layout". Defaults listed are its reset values.
 
 `cfg_mode`, `cfg_sclk_sel` and `cfg_miso_dly` change bit timing, so they are latched on the rising edge of `link_en`. The other fields are thresholds compared against counters; they are not latched, and a change takes effect from the next comparison. Changing them while running cannot misalign the link.
 
@@ -261,7 +261,7 @@ Mode 1 runs a single protocol (including Ethernet and high-speed SPI slave) and 
 - Clears E[s], C[s], the last-reported value, and the NACK/ACK pending flags (including `nack_sent`). `st_nack_cnt[s]` is not affected; only `clr_nack[s]` clears it.
 - If the MISO parser is in the middle of a record for SM *s* (its SEQ or payload), the rest of that record is still counted by its length code but discarded: nothing is written to RX FIFO[s], no NACK is raised, and `st_hdr_err` does not count. The parser then waits for the next header. In mode 1, a CLK1 pause for that record is released, since RX FIFO[s] is now empty.
 - If the reset arrives while the header of an SM *s* record is still being received, or in the cycle it completes, and `sm_rst[s]` has fallen again before the SEQ byte, that record is not guaranteed to be skipped: it is checked against the cleared E[s] = 0 like any other record. Correct behaviour relies on the reset sequence in section 8, which ensures no SM *s* record is in flight when the reset is written.
-- `sm_rst[s]` must stay high for at least one full MISO byte time. A CSR bit written 1 then 0 over UART meets this easily; a global soft reset implemented as a single-cycle pulse does not, and must be stretched or registered before it drives `sm_rst`.
+- `sm_rst[s]` must stay high for at least one full MISO byte time. A CSR bit written 1 then 0 over UART meets this easily; a global soft reset implemented as a single-cycle pulse does not, and must be stretched or registered before it drives `sm_rst`. `pem_link_csr` stretches the engine's one-clock soft reset to 1024 `clk`.
 - If a TX record for SM *s* is being transmitted on MOSI, the remaining payload bytes are padded with `0x00` so the record length stays valid.
 - If an ACK or NACK for SM *s* has sent its first byte but not its second, the second byte is sent as `0x00`. This matches the cleared state: ACK 0 = nothing pulled since reset, NACK 0 = resend from position 0.
 - While `sm_rst[s]` stays high, RX FIFO[s] and TX FIFO[s] are cleared every cycle: bytes the SM pushes are dropped, and MISO records for SM *s* are skipped by their length code without NACK.

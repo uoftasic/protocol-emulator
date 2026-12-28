@@ -176,12 +176,12 @@ module pem_link_rx #(
             // E[s] advances only on a byte actually written into RX FIFO[s]
             if(fifo_wren[dest_fifo_q]) expected_seq[dest_fifo_q*8 +: 8] <= expected_seq[dest_fifo_q*8 +: 8] + 1;
             // nack_sent: set together with nack_req, cleared when a payload byte is accepted
-            foreach (nack_sent[j]) begin
+            for (int j = 0; j < N; j++) begin
                 if(fifo_wren[j])     nack_sent[j] <= 1'b0;
                 else if(nack_req[j]) nack_sent[j] <= 1'b1;
             end
             // sm_clr last so it wins over the updates above
-            foreach (sm_clr[j]) begin
+            for (int j = 0; j < N; j++) begin
                 if(sm_clr[j]) begin
                     expected_seq[8*j +: 8] <= '0;
                     nack_sent[j]           <= 1'b0;

@@ -1,4 +1,3 @@
-`timescale 1ns/1ps
 //MISO_SMP_PH is the sample phase, picks when we grab the MISO bit
 //Sclk is a slower clocl that the protocol emulator generates form CLK, becuase we need MISO to run round trip in time
 
