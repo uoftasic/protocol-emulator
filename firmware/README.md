@@ -286,8 +286,8 @@ n = pem_eth_build_payload(out, SM_RMII_TX, &seq, data, len, true);    /* header 
 n = pem_eth_build_payload(out, SM_RMII_TX, &seq, frame, len, false);  /* a whole frame without FCS */
 ```
 
-Command `N` is the same as `n`, but its answers go through the builder: the MCU no longer computes
-the FCS or the padding. Run `./net_test.ps1 -Build` for it. Received frames are still checked by the
+Command `N` is the same as `n`, but its answers go through the builder: the MCU sends only the
+payload behind the Ethernet header, and the header again when it changes. Run `./net_test.ps1 -Build` for it. Received frames are still checked by the
 MCU.
 
 | Test | Result |
@@ -295,7 +295,9 @@ MCU.
 | Block test, L from 0 to 2047, with and without header, random stalls on both sides | Every byte as in the model with zlib's CRC |
 | Simulation, RMII and RGMII TX, 21 frames with and without header, two headers | Frames on the wire byte for byte correct; gap and TXD timing as without the builder |
 | Simulation, RGMII both ways, also inside the FPGA wrapper | No error |
-| Boards | **Not tested yet** |
+| Boards, 2026-12-28, `net_test.ps1 -Build`: DE1-SoC PHY to a PC, 10BASE-T full duplex | 200 of 200 pings and 145,298 of 145,298 UDP datagrams (4 to 1472 bytes) came back correct, up to 9.4 Mbit/s each way. The header was stored 8 times |
+| Boards, the same with whole frames, without the stored header | 200 of 200 pings, 93,277 of 93,277 datagrams |
+| Boards, builder off: `net_test.ps1` and all earlier tests (command `a`) | No check failed |
 
 The lowest TX FIFO level in a frame was 2 of 8 instead of 4. This happens with short frames sent
 back to back. A 15-byte payload goes as a 16-byte and a 1-byte record, the next prefix gets a record

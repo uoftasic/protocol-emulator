@@ -131,7 +131,9 @@ Quartus 18.1 rejects a few constructs in `gpio_mapping_table.sv`, `pem_core_arra
 and `uart-controller.sv`. `create_project.tcl` rewrites them in the copy it compiles,
 `build/rtl`, and stops if a rewrite no longer matches the source. `src/` is not changed.
 
-Result at 50 MHz: 3,562 ALMs (11 %), worst setup slack +0.505 ns (slow model, 85 C).
+Result at 50 MHz with the Ethernet frame builder: 3,718 ALMs (12 %), worst setup slack +0.378 ns (slow
+model, 85 C), with fitter seed 3. Seeds 1 and 4 miss setup by about 0.1 ns, on paths to
+`GPIO_SPI_CS_N` with seed 1. Without the builder: 3,562 ALMs, +0.505 ns.
 
 The wrapper adds no synchronizer to the UART RX, so the one in `pem_system` is tested here as in the
 ASIC.

@@ -2,8 +2,9 @@
  *
  * The Ethernet PHY of the FPGA board (KSZ9021RN) on the RGMII programs. The FPGA gets at its pins only
  * after fpga/de1soc/hps/hps_pins.tcl. The board then answers ARP, ping and UDP echo at net_host until
- * a character arrives on the console; net_test.ps1 is the other side. With chip_builds the frame
- * builder of the chip adds padding and FCS to the answers (command N); the MCU sends only the frame. */
+ * a character arrives on the console; net_test.ps1 is the other side. With chip_builds the
+ * frame builder of the chip adds header, padding and FCS to the answers (command N): the MCU sends only
+ * the payload, and the header again when it changes. */
 
 #include "pem_net.h"
 
@@ -114,6 +115,9 @@ static void net_serve(void)
     print("  %s %lu frames in, %lu answered (%lu kB), %lu not for us, %lu bad FCS, %lu dropped, %lu link change(s)\n",
           ok ? "PASS" : "FAIL", (unsigned long)net.good, (unsigned long)net.replies, (unsigned long)(net.bytes / 1000u),
           (unsigned long)net.other, (unsigned long)net.bad, (unsigned long)net.dropped, (unsigned long)changes);
+    if (eth_tx.chip_builds)
+        print("       header stored on the chip %lu time(s), the other frames sent as payload only\n",
+              (unsigned long)eth_tx.hdr_loads);
     if (!ok)
         print("       late %lu, overrun %d, hdr %ld, link %lX, bad bytes %lu\n", (unsigned long)eth_tx.late, overrun,
               (long)hdr, (unsigned long)link_bad, (unsigned long)eth_rx.parser.bad_bytes);

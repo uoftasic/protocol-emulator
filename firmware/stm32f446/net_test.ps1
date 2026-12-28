@@ -1,7 +1,7 @@
 # Test the Ethernet port of the FPGA board (command n) from this PC: ping, then UDP echo.
 #   .\net_test.ps1                   10 s of UDP traffic per line
 #   .\net_test.ps1 -Seconds 60
-#   .\net_test.ps1 -Build            the chip adds padding and FCS to the answers (command N)
+#   .\net_test.ps1 -Build            the chip adds header, padding and FCS to the answers (command N)
 # Connect the RJ45 of the DE1-SoC to a free network port of the PC, and run
 # fpga/de1soc/hps/hps_pins.tcl once after the board was powered up. The board is 169.254.77.2: a PC
 # port without DHCP gives itself an address in the same network after a while, so no network setting
@@ -75,7 +75,10 @@ try {
     }
     # The PC needs its own address first, up to a minute without a DHCP server
     $ping = New-Object System.Net.NetworkInformation.Ping
-    while ($ping.Send($Address, 500).Status -ne 'Success') {
+    while ($true) {
+        # Send throws while the port has no address, for example just after the link came back
+        try { if ($ping.Send($Address, 500).Status -eq 'Success') { break } }
+        catch [System.Net.NetworkInformation.PingException] { }
         if ((Get-Date) -gt $end) { throw "$Address does not answer to ping" }
         Start-Sleep -Milliseconds 500
     }

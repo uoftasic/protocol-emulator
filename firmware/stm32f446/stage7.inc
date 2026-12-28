@@ -15,7 +15,9 @@ static struct {
     uint8_t  seq;
     uint32_t late;              /* the DMA passed the start of a frame before it was complete */
     uint32_t starved;           /* the ring ran empty between two frames */
-    bool     chip_builds;       /* the frame builder of the chip adds padding and FCS (ETH_CFG) */
+    bool     chip_builds;       /* the frame builder of the chip adds header, padding and FCS (ETH_CFG) */
+    uint8_t  hdr[PEM_ETH_HDR_LEN];  /* the header stored on the chip */
+    uint32_t hdr_loads;
 } eth_tx;
 
 static void eth_tx_update(void)
@@ -63,9 +65,19 @@ static void eth_put(const uint8_t *stream, uint32_t n)
 static void eth_send(const uint8_t *frame, uint32_t len)
 {
     static uint8_t stream[PEM_ETH_MAX_STREAM];
-    eth_put(stream, (uint32_t)(eth_tx.chip_builds
-                                   ? pem_eth_build_payload(stream, SM_RMII_TX, &eth_tx.seq, frame, len, false)
-                                   : pem_eth_build_tx(stream, SM_RMII_TX, &eth_tx.seq, frame, len)));
+    size_t n = 0;
+    if (!eth_tx.chip_builds) {
+        n = pem_eth_build_tx(stream, SM_RMII_TX, &eth_tx.seq, frame, len);
+    } else {
+        if (eth_tx.hdr_loads == 0 || memcmp(eth_tx.hdr, frame, PEM_ETH_HDR_LEN) != 0) {
+            memcpy(eth_tx.hdr, frame, PEM_ETH_HDR_LEN);
+            eth_tx.hdr_loads++;
+            n = pem_eth_build_header(stream, SM_RMII_TX, &eth_tx.seq, eth_tx.hdr);
+        }
+        n += pem_eth_build_payload(stream + n, SM_RMII_TX, &eth_tx.seq, frame + PEM_ETH_HDR_LEN,
+                                   len - PEM_ETH_HDR_LEN, true);
+    }
+    eth_put(stream, (uint32_t)n);
 }
 
 /* size 0: 60 to 1514 bytes, mixed */

@@ -101,5 +101,5 @@ smaller.
   of a frame by a time-out.
 - **IP and UDP.** The header could cover IPv4 and UDP (42 bytes). The chip would then fill in the
   lengths and the IP header checksum. That needs 3 times the header storage.
-- **Not tested on the board.** The FPGA wrapper is in the co-simulation (`*_board`), but this RTL
-  has not been built in Quartus yet.
+- **Other link partners.** On the boards the builder has run at 10 Mbit/s with one PC and one cable.
+  See [the firmware README](../../../firmware/README.md).

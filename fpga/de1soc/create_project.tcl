@@ -89,6 +89,9 @@ set_global_assignment -name DEVICE 5CSEMA5F31C6
 set_global_assignment -name TOP_LEVEL_ENTITY de1soc_top
 set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
 set_global_assignment -name NUM_PARALLEL_PROCESSORS 4
+# The paths to GPIO_SPI_CS_N have little slack: with seeds 1 and 4 setup fails by about 0.1 ns.
+# After a change of the RTL, check the timing report and try other seeds if needed.
+set_global_assignment -name SEED 3
 set_global_assignment -name RESERVE_ALL_UNUSED_PINS_WEAK_PULLUP "AS INPUT TRI-STATED"
 
 set_global_assignment -name SYSTEMVERILOG_FILE ../de1soc_top.sv
