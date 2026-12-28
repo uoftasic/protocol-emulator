@@ -250,7 +250,8 @@ only**: gigabit needs 125 MHz, and 100 Mbit/s is out of reach for the same reaso
   [fpga/de1soc/README.md](../fpga/de1soc/README.md#the-ethernet-port).
 
 Command `n` sets up the PHY and answers ARP, ping and UDP echo at 169.254.77.2 until a key is pressed.
-With a cable from the RJ45 of the DE1-SoC to a free port of the PC, `net_test.ps1` runs the PC side:
+With a cable from the RJ45 of the DE1-SoC to a network port of the PC, `net_test.ps1` runs the PC side.
+The port needs no settings: without a DHCP server Windows gives it an address in the same network.
 
 ```powershell
 quartus_stp -t ../../fpga/de1soc/hps/hps_pins.tcl
@@ -263,7 +264,12 @@ quartus_stp -t ../../fpga/de1soc/hps/hps_pins.tcl
 | Simulation, RX: PHY clock exact and 200 ppm off, data 15 ns early, missing preamble, short gaps, broken frames | Good frames received, broken ones dropped |
 | Simulation, both ways with MDIO polling, also inside the FPGA wrapper | No error; TX FIFO at least 4 of 8, RX FIFO at most 7 of 8 |
 | DE1-SoC, MDIO from the FPGA through the loaned pins, without the chip | KSZ9021RN identified: 0x0022, 0x1611 |
-| Boards, chip, PHY, cable and PC | **Not tested yet** |
+| Boards, cable to a PC (Realtek USB adapter), `net_test.ps1 -Seconds 6`, 2026-12-28 | Link at 10 Mbit/s full duplex; 200 of 200 pings answered |
+| The same, UDP echo with 18 to 1472 bytes, 1 to 8 datagrams at once | 57,570 datagrams, none lost or wrong; no frame with a bad FCS |
+| The same, 4 datagrams of 1472 bytes at once | 9.34 Mbit/s of UDP data each way at the same time, 98 % of the possible 9.57 |
+
+The board echoes a frame only after it has all of it, and the MCU buffers two large answers. More data
+under way than in the test may be dropped. Tested with one link partner, one cable and one pair of boards.
 
 ## Results on the boards
 

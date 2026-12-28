@@ -88,7 +88,7 @@ try {
         '  {0} ping {1} bytes: {2} of 100 answered, at most {3} ms' -f @('FAIL', 'PASS')[[int]$ok], $size,
             $times.Count, ($times | Measure-Object -Maximum).Maximum
     }
-    foreach ($case in @(18, 1), @(1472, 1), @(1472, 2), @(0, 2)) {
+    foreach ($case in @(18, 1), @(18, 8), @(1472, 1), @(1472, 2), @(1472, 3), @(1472, 4), @(0, 2), @(0, 4)) {
         $r = [UdpEcho]::Run($Address, $case[0], $case[1], $Seconds * 1000)
         $ok = $r[0] -gt 100 -and $r[1] -eq $r[0] -and $r[2] -eq 0
         if (-not $ok) { $failed++ }
