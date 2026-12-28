@@ -263,10 +263,18 @@ uint32_t miso_dma_index(void *ctx)
     return (MISO_RING_SIZE - DMA2_Stream3->NDTR) % MISO_RING_SIZE;
 }
 
-uint32_t mosi_dma_index(void)
+/* The DMA counts a received item before it writes it to memory: read at once, about half of the newest
+ * bytes were still the old ones. Take the count, then give the write time to finish. */
+static uint32_t dma_received(const DMA_Stream_TypeDef *stream, uint32_t size)
 {
-    return (MOSI_RING_SIZE - DMA1_Stream0->NDTR) % MOSI_RING_SIZE;
+    uint32_t left = stream->NDTR;
+    for (uint32_t start = DWT->CYCCNT; DWT->CYCCNT - start < 64;) {
+    }
+    __DMB();
+    return (size - left) % size;
 }
+
+uint32_t mosi_dma_index(void) { return dma_received(DMA1_Stream0, MOSI_RING_SIZE); }
 
 /* ---- SCLK_RX edge counter ---- */
 
@@ -408,7 +416,7 @@ void chip_uart_normal(void)
     (void)USART2->DR;
 }
 
-uint32_t chip_uart_index(void) { return (UART_RING_SIZE - DMA1_Stream5->NDTR) % UART_RING_SIZE; }
+uint32_t chip_uart_index(void) { return dma_received(DMA1_Stream5, UART_RING_SIZE); }
 
 bool chip_uart_send(const uint8_t *data, uint32_t len)
 {
