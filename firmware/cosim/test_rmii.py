@@ -4,6 +4,10 @@ test_rgmii.py runs the same test over RGMII.
 
 SCENARIO = tx, rx or duplex. The link bytes are made and read by firmware/common/pem_eth.c; the
 frames on the RMII pins are made and checked here, with zlib's CRC.
+
+BUILD=1 turns on the frame builder of the chip (ETH_CFG): the MCU stores a header once and then
+sends only payloads, half of them behind the stored header and half as whole frames without FCS.
+The chip adds count, header, padding and FCS; the frames on the wire must be the same.
 """
 
 import ctypes
@@ -17,6 +21,7 @@ from cocotb.triggers import ClockCycles, Timer
 from test_cosim import lib, read_csr, uart_send, write_csr
 
 SCENARIO = os.environ.get("SCENARIO", "duplex")
+BUILD = os.environ.get("BUILD") == "1"
 RGMII = os.environ.get("ETH_IF") == "rgmii"
 TX, RX, MDIO, TXC = range(4)                # core and SM numbers
 PROGRAMS = {TX: 19, RX: 20, MDIO: 21, TXC: 22} if RGMII else {TX: 4, RX: 5, MDIO: 6}
@@ -26,6 +31,7 @@ for name in ("load", "num_writes", "write", "eth_len", "eth_bad_bytes", "eth_ite
     getattr(lib, f"cs_{name}").restype = ctypes.c_uint32
 lib.cs_eth_frame.restype = lib.cs_eth_item_data.restype = ctypes.POINTER(ctypes.c_uint8)
 lib.pem_eth_build_tx.restype = ctypes.c_size_t
+lib.pem_eth_build_payload.restype = lib.pem_eth_build_header.restype = ctypes.c_size_t
 lib.pem_mdio_result.restype = ctypes.c_int32
 
 rng = random.Random(1)
@@ -33,6 +39,13 @@ rng = random.Random(1)
 
 def make_frame(size):
     return bytes(rng.randrange(256) for _ in range(size))
+
+
+def make_tx_frame(miso, size, i):
+    """With BUILD the odd ones start with the stored header; sizes below 14 stay raw."""
+    if BUILD and i % 2 and size >= 14:
+        return miso.header + make_frame(size - 14)
+    return make_frame(size)
 
 
 def with_fcs(frame):
@@ -47,12 +60,28 @@ class Miso:
         self.data = bytearray()
         self.seq = ctypes.c_uint8(0)
         self.mdio_seq = 0
+        self.header = None
 
     def frame(self, frame):
+        """A whole frame, without FCS. With BUILD, every other one goes as a payload behind the
+        stored header, if it starts with that header."""
         out = (ctypes.c_uint8 * 1640)()
-        n = lib.pem_eth_build_tx(out, TX, ctypes.byref(self.seq), frame, ctypes.c_size_t(len(frame)))
+        if not BUILD:
+            n = lib.pem_eth_build_tx(out, TX, ctypes.byref(self.seq), frame, ctypes.c_size_t(len(frame)))
+        elif frame[:14] == self.header:
+            payload = frame[14:]
+            n = lib.pem_eth_build_payload(out, TX, ctypes.byref(self.seq), payload, ctypes.c_size_t(len(payload)), True)
+        else:
+            n = lib.pem_eth_build_payload(out, TX, ctypes.byref(self.seq), frame, ctypes.c_size_t(len(frame)), False)
         assert 0 < n <= 1640
         self.data += bytes(out[:n])
+
+    def store_header(self, header):
+        out = (ctypes.c_uint8 * 64)()
+        n = lib.pem_eth_build_header(out, TX, ctypes.byref(self.seq), header)
+        assert n == 18
+        self.data += bytes(out[:n])
+        self.header = header
 
     def mdio(self, write, reg, value=0, phy=1):
         out = (ctypes.c_uint8 * 8)()
@@ -96,11 +125,18 @@ async def test_rmii(dut):
     miso.mdio(0, 2, phy=9)
     mdio_wanted = [*((0x0022, 0x1611) if RGMII else (0x0007, 0xC0F1)), None, 0x0041, -1]
 
+    if BUILD:
+        miso.store_header(bytes.fromhex("02 00 00 00 00 01 02 50 45 4d 00 02 08 00"))
     if SCENARIO == "tx":
         # 14 and 59 are padded. With the FCS, 252, 508 and 1020 end on a multiple of 256.
-        for size in (14, 59, 60, 61, 251, 252, 253, 508, 1020, 1514, 60, 1514):
-            sent.append(make_frame(size))
+        sizes = (14, 59, 60, 61, 251, 252, 253, 508, 1020, 1514, 60, 1514)
+        if BUILD:   # also a header alone, and both sides of 60 with the header
+            sizes += (15, 14, 45, 46, 47, 73, 74, 75, 1513)
+        for i, size in enumerate(sizes):
+            sent.append(make_tx_frame(miso, size, i))
             miso.frame(sent[-1])
+            if BUILD and i == 14:       # another header between frames
+                miso.store_header(bytes.fromhex("ff ff ff ff ff ff 02 50 45 4d 00 02 88 b5"))
     if SCENARIO == "rx":
         gap = round(9.6 / UNIT_US)
         for i, size in enumerate((60, 61, 62, 63, 64, 300, 1514, 1514, 60, 60, 60, 100)):
@@ -117,8 +153,8 @@ async def test_rmii(dut):
                 rxd += to_wire(broken if i == 2 else broken[:30], 7, 0) + [IDLE] * gap
                 bad += 1
     if SCENARIO == "duplex":
-        for size in (1514, 60, 1514, 60, 60, 1514, 60, 1514, 1000):
-            sent.append(make_frame(size))
+        for i, size in enumerate((1514, 60, 1514, 60, 60, 1514, 60, 1514, 1000)):
+            sent.append(make_tx_frame(miso, size, i))
             miso.frame(sent[-1])
             if size > 1000:                 # poll the link state during the traffic
                 miso.mdio(0, 1)
@@ -150,6 +186,9 @@ async def test_rmii(dut):
     if RGMII:       # PHY 15 and 16 high, from pins 7 and 6 of the RX core: they select the port in the FPGA wrapper
         for addr, value in ((0x3E, 0xC0), (0x3F, 0xC0), (0x17, 0x2F), (0x18, 0x2E)):
             await write_csr(dut, addr, value)
+    if BUILD:
+        await write_csr(dut, 0x6D, 1 | TX << 1)
+        assert await read_csr(dut, 0x6D) == 1 | TX << 1, "ETH_CFG"
     await write_csr(dut, 0x61, 0x0044)
     await write_csr(dut, 0x60, 0x0033)
     for core in PROGRAMS:
@@ -241,6 +280,6 @@ async def test_rmii(dut):
     if RGMII and sent:
         margins.append(f"TXD setup {setup} ns, hold {hold} ns")
     dut._log.info(
-        f"{'RGMII' if RGMII else 'RMII'} {SCENARIO}: {at} IMEM words, TX {len(sent)} frames, gap {min(gaps, default=0) * 0.02:.2f} us, "
+        f"{'RGMII' if RGMII else 'RMII'} {SCENARIO}{' built on chip' if BUILD else ''}: {at} IMEM words, TX {len(sent)} frames, gap {min(gaps, default=0) * 0.02:.2f} us, "
         f"RX {len(received)} frames, {dropped} bad ones dropped, MDIO {len(mdio_wanted)} accesses; {'; '.join(margins)}"
     )

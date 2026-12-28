@@ -55,7 +55,7 @@ extern "C" {
 #define PEM_CSR_LINK_SM_RST     0x63u
 #define PEM_CSR_LINK_SM_CFG(s)  (0x64u + (s))
 #define PEM_CSR_LINK_SM_STATUS(s) (0x68u + (s))
-#define PEM_CSR_LINK_RESERVED   0x6Du
+#define PEM_CSR_LINK_RESERVED   0x6Eu     /* 0x6D is ETH_CFG */
 #define PEM_LINK_CTRL_RESET     0x0020u
 #define PEM_LINK_TX_CFG_RESET   0x0104u
 #define PEM_LINK_SM_CFG_RESET   0x2004u

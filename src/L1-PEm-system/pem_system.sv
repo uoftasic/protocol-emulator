@@ -7,6 +7,7 @@
 //   * SPI pins        <-> pem_link
 //   * pem_link        <-> pem_engine core-array TX/RX FIFOs (direction swap, see below)
 //   * pem_link_csr    <-> pem_engine Link CSR port (0x60-0x6F) and pem_link cfg_* / st_* ports
+//   * pem_eth_frame   on the link -> core stream of one SM, set by ETH_CFG (0x6D, here)
 //   * UART            -> uart_controller -> temp_uart_programmer (TEMPORARY) -> engine CSR/IMEM ports
 //
 // Resets
@@ -124,6 +125,17 @@ module pem_system #(
     logic [NUM_CORES*4-1:0]     link_st_rx_level;
     logic [NUM_CORES*4-1:0]     link_st_tx_level;
 
+    // Ethernet frame builder and ETH_CFG (0x6D): [0] enable, [2:1] SM
+    logic                       eth_en;
+    logic [1:0]                 eth_sm;
+    logic                       eth_csr_sel;
+    logic [NUM_CORES*8-1:0]     core_tx_data;     // engine i_tx_fifo_*, after the builder
+    logic [NUM_CORES-1:0]       core_tx_valid;
+    logic [NUM_CORES-1:0]       link_rx_ready;
+    logic [7:0]                 eth_out_data;
+    logic                       eth_out_valid;
+    logic                       eth_in_ready;
+
     // UART
     logic                       uart_tx_busy;
     logic [7:0]                 uart_rx_data;
@@ -153,8 +165,8 @@ module pem_system #(
         .i_imem_wren          (prog_imem_wren),
 
         // Core-array FIFOs: the link drives the TX side, see the swap note at u_link
-        .i_tx_fifo_data       (link_rx_data),
-        .i_tx_fifo_valid      (link_rx_valid),
+        .i_tx_fifo_data       (core_tx_data),
+        .i_tx_fifo_valid      (core_tx_valid),
         .o_tx_fifo_ready      (eng_tx_fifo_ready),
         .o_tx_fallback_event  (eng_tx_fallback_event),
         .o_rx_fifo_data       (eng_rx_fifo_data),
@@ -167,7 +179,7 @@ module pem_system #(
         .o_link_csr_addr      (eng_link_csr_addr),
         .o_link_csr_din       (eng_link_csr_din),
         .o_link_csr_wren      (eng_link_csr_wren),
-        .i_link_csr_dout      (link_csr_dout),
+        .i_link_csr_dout      (eth_csr_sel ? {13'd0, eth_sm, eth_en} : link_csr_dout),
         .i_link_csr_error     (link_csr_error),
 
         .i_phy_in             (i_phy_in),
@@ -193,7 +205,7 @@ module pem_system #(
 
         .rx_data        (link_rx_data),         // -> engine i_tx_fifo_data
         .rx_valid       (link_rx_valid),        // -> engine i_tx_fifo_valid
-        .rx_ready       (eng_tx_fifo_ready),    // <- engine o_tx_fifo_ready
+        .rx_ready       (link_rx_ready),        // <- engine o_tx_fifo_ready, or the builder
 
         .tx_data        (eng_rx_fifo_data),     // <- engine o_rx_fifo_data
         .tx_valid       (eng_rx_fifo_valid),    // <- engine o_rx_fifo_valid
@@ -233,7 +245,7 @@ module pem_system #(
 
         .csr_addr           (eng_link_csr_addr),
         .csr_din            (eng_link_csr_din),
-        .csr_wren           (eng_link_csr_wren),
+        .csr_wren           (eng_link_csr_wren && !eth_csr_sel),
         .csr_dout           (link_csr_dout),
         .csr_error          (link_csr_error),
 
@@ -258,6 +270,48 @@ module pem_system #(
         .st_rx_level        (link_st_rx_level),
         .st_tx_level        (link_st_tx_level)
     );
+
+    // -------------------- Ethernet frame builder --------------------
+
+    // ETH_CFG takes the reserved Link address 0x6D: the Link CSR bank does not see its writes,
+    // so they are not rejected. Kept over a soft reset, like the Link registers.
+    assign eth_csr_sel = eng_link_csr_addr == 4'hD;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            eth_en <= 1'b0;
+            eth_sm <= 2'd0;
+        end else if (eng_link_csr_wren && eth_csr_sel) begin
+            eth_en <= eng_link_csr_din[0] && {30'd0, eng_link_csr_din[2:1]} < NUM_CORES;
+            eth_sm <= eng_link_csr_din[2:1];
+        end
+    end
+
+    // The builder sits on the stream of SM eth_sm; it is a wire while eth_en is low. The SM
+    // reset of the Link (LINK_SM_RST, or the stretch of a soft reset) also resets the builder.
+    pem_eth_frame u_eth_frame (
+        .clk      (clk),
+        .rst      (rst),
+        .i_enable (eth_en),
+        .i_clear  (link_sm_rst[eth_sm]),
+        .i_data   (link_rx_data[eth_sm*8 +: 8]),
+        .i_valid  (link_rx_valid[eth_sm]),
+        .o_ready  (eth_in_ready),
+        .o_data   (eth_out_data),
+        .o_valid  (eth_out_valid),
+        .i_ready  (eng_tx_fifo_ready[eth_sm])
+    );
+
+    always_comb begin
+        core_tx_data  = link_rx_data;
+        core_tx_valid = link_rx_valid;
+        link_rx_ready = eng_tx_fifo_ready;
+        if (eth_en) begin
+            core_tx_data[eth_sm*8 +: 8] = eth_out_data;
+            core_tx_valid[eth_sm]       = eth_out_valid;
+            link_rx_ready[eth_sm]       = eth_in_ready;
+        end
+    end
 
     // -------------------- UART --------------------
 

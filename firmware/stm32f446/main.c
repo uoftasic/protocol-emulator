@@ -237,9 +237,9 @@ static void stage2(void)
 
     write_csr(PEM_CSR_LINK_RESERVED, 0xFFFF);
     v = read_csr(PEM_CSR_CORE_STATUS);
-    check(v >= 0 && (v & PEM_CORE_STATUS_ERROR) != 0, "sticky error after writing 0x6D", (uint32_t)v & 0x4, 0x4);
+    check(v >= 0 && (v & PEM_CORE_STATUS_ERROR) != 0, "sticky error after writing 0x6E", (uint32_t)v & 0x4, 0x4);
     v = read_csr(PEM_CSR_LINK_RESERVED);
-    check(v == 0, "reserved 0x6D reads 0", (uint32_t)v, 0);
+    check(v == 0, "reserved 0x6E reads 0", (uint32_t)v, 0);
     write_csr(PEM_CSR_CORE_STATUS, PEM_CORE_STATUS_ERROR);
     v = read_csr(PEM_CSR_CORE_STATUS);
     check((v & PEM_CORE_STATUS_ERROR) == 0, "sticky error cleared by W1C", (uint32_t)v & 0x4, 0);
@@ -537,7 +537,7 @@ int main(void)
     board_init();
     leds(false, true, false);
     chip_reset();
-    print("\nPEm bring-up firmware. Commands: 2 3 4 5 6 7 8 9 i u n b l e s m j v a r\n");
+    print("\nPEm bring-up firmware. Commands: 2 3 4 5 6 7 8 9 i u n N b l e s m j v a r\n");
 
     for (;;) {
         int c = console_getc();
@@ -563,7 +563,8 @@ int main(void)
         case 'j': stage10(6000); break;
         case 'u': stage11(1000); break;
         case 'v': stage11(6000); break;
-        case 'n': stage12(); break;
+        case 'n': stage12(false); break;
+        case 'N': stage12(true); break;
         case 'a': stage2(); stage3(); stage4(); stage5(); stage6(); stage7(2000); stage8(1000); stage9(1000);
             stage10(1000); stage11(1000); break;
         case 'r': chip_reset(); print("chip reset\n"); break;

@@ -122,7 +122,8 @@ L1 adapter.
 | 0x64+s | LINK_SM_CFG[s] | RW | [7:0] ack_every; [15:8] ack_timeout (0 means 256). Reset 0x2004 for each SM. |
 | 0x68+s | LINK_SM_STATUS[s] | RO/strobe | [7:0] NACK count (saturating); [11:8] RX FIFO level; [15:12] TX FIFO level. Write bit 0 = 1 clears the NACK count. |
 | 0x6C | LINK_DIAG | RW1C | [N-1:0] TX fallback sticky per SM; [7:4] RX drop sticky per SM (bit 4+s). Write 1 clears. Fed by the engine's `o_tx_fallback_event` (NOBLOCK PULL fallback) and `o_rx_drop_event` (NOBLOCK PUSH drop) pulses; held by the Link/L1 adapter. PEm Link has no diagnostic ports. Not an error. |
-| 0x6D-0x6F | Reserved | - | Link CSR owner: read 0; writes rejected through `i_link_csr_error` (sets CORE_STATUS[2]). |
+| 0x6D | ETH_CFG | RW | [0] Ethernet frame builder on; [2:1] its SM. Held in `pem_system`, not in `pem_link_csr`; never rejected. See [L2_ETH_FRAME.md](../L2-eth-frame/L2_ETH_FRAME.md). |
+| 0x6E-0x6F | Reserved | - | Link CSR owner: read 0; writes rejected through `i_link_csr_error` (sets CORE_STATUS[2]). |
 
 SM blocks s >= NUM_CORES read 0 and reject writes through `i_link_csr_error`. The RW-while-retained rule for cores does not apply to Link CSRs. Port timing: readback on `i_link_csr_dout` is combinational, in the same cycle as `o_link_csr_addr`. `i_link_csr_error` is a one-cycle pulse registered by the Link CSR owner; it sets CORE_STATUS[2].
 
@@ -169,7 +170,7 @@ The engine exposes the Link side as ports. L1-PEm-system must supply the rest:
    implement the Link registers in the layout in [Link CSR layout](#link-csr-layout-0x60-0x6f-owned-by-pem-link--l1), and
    return readback on `i_link_csr_dout`, with the port timing given in the Link
    CSR section. Raise `i_link_csr_error` for writes to reserved addresses
-   (0x6D-0x6F) and SM-index blocks at or above NUM_CORES.
+   (0x6E-0x6F; 0x6D is ETH_CFG in `pem_system`) and SM-index blocks at or above NUM_CORES.
 3. **`sm_rst` stretch.** On `o_soft_reset`, hold per-SM link reset high for 1024
    clk (chosen to exceed one MISO byte time, 256 clk at the slowest divider).
    Full reset clears the stretch.

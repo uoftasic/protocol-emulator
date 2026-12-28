@@ -1,11 +1,13 @@
 # Test the Ethernet port of the FPGA board (command n) from this PC: ping, then UDP echo.
 #   .\net_test.ps1                   10 s of UDP traffic per line
 #   .\net_test.ps1 -Seconds 60
+#   .\net_test.ps1 -Build            the chip adds padding and FCS to the answers (command N)
 # Connect the RJ45 of the DE1-SoC to a free network port of the PC, and run
 # fpga/de1soc/hps/hps_pins.tcl once after the board was powered up. The board is 169.254.77.2: a PC
 # port without DHCP gives itself an address in the same network after a while, so no network setting
 # has to be changed.
-param([int]$Seconds = 10, [string]$Address = '169.254.77.2', [int]$LinkTimeout = 60, [string]$Port)
+param([int]$Seconds = 10, [string]$Address = '169.254.77.2', [int]$LinkTimeout = 60, [string]$Port,
+      [switch]$Build)
 $ErrorActionPreference = 'Stop'
 if (-not $Port) {
     $dev = Get-CimInstance Win32_PnPEntity | Where-Object { $_.DeviceID -match 'VID_0483&PID_374B&MI_02' }
@@ -61,7 +63,7 @@ $sp.Open()
 $failed = 0
 try {
     $sp.DiscardInBuffer()
-    $sp.Write('n')
+    $sp.Write($(if ($Build) { 'N' } else { 'n' }))
     $end = (Get-Date).AddSeconds($LinkTimeout)
     $up = $false
     while (-not $up) {

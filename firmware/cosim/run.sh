@@ -91,6 +91,11 @@ run rgmii_rx_skew rgmii RXD_SKEW_PS=-15000 SCENARIO=rx
 run rgmii_duplex  rgmii RXC_PERIOD_PS=399920 SCENARIO=duplex
 # and on the FPGA wrapper, through the pads of the Ethernet PHY
 run rgmii_duplex_board rgmii RXC_PERIOD_PS=399920 SCENARIO=duplex
+# Frames built on the chip: the MCU sends payloads, the chip adds header, padding and FCS
+run rmii_tx_build         rmii MISO_DELAY_NS=22 SCENARIO=tx BUILD=1
+run rgmii_tx_build        rgmii RXD_SKEW_PS=500 SCENARIO=tx BUILD=1
+run rgmii_duplex_build    rgmii RXC_PERIOD_PS=399920 SCENARIO=duplex BUILD=1
+run rgmii_duplex_build_board rgmii RXC_PERIOD_PS=399920 SCENARIO=duplex BUILD=1
 # The answers of the network host in the firmware, without a simulator
 start net net
 # SPI slave with an external master

@@ -27,6 +27,25 @@ uint32_t pem_eth_crc32(const uint8_t *data, size_t len);
  * Copy all of it into the MISO ring, the first byte last: a gap would corrupt the frame. */
 size_t pem_eth_build_tx(uint8_t *out, uint8_t sm, uint8_t *seq, const uint8_t *frame, size_t len);
 
+/* ---- Frames built on the chip ----
+ * With the frame builder on (ETH_CFG, CSR 0x6D) the chip adds the byte count, the stored header,
+ * the padding and the FCS itself; the TX programs are the same. The MCU sends a 2-byte prefix
+ * and the payload. Copy each result into the MISO ring as above, the first byte last. */
+#define PEM_ETH_CFG_ADDR    0x6Du
+#define PEM_ETH_CFG(sm)     ((uint16_t)(1u | (sm) << 1))    /* builder on, on this SM */
+#define PEM_ETH_HDR_LEN     14u
+#define PEM_ETH_MAX_PAYLOAD 1500u                           /* with the stored header */
+#define PEM_ETH_PRE_HDR     0x8000u                         /* prefix flags */
+#define PEM_ETH_PRE_LOAD    0x4000u
+
+/* Store destination, source and EtherType on the chip, for the frames sent with header. */
+size_t pem_eth_build_header(uint8_t *out, uint8_t sm, uint8_t *seq, const uint8_t header[PEM_ETH_HDR_LEN]);
+/* One frame. With with_header, the payload goes behind the stored header (len up to 1500);
+ * without, it is the whole frame from the destination address on (len up to 1514). Returns
+ * the number of bytes, or 0 if the frame is too long. */
+size_t pem_eth_build_payload(uint8_t *out, uint8_t sm, uint8_t *seq, const uint8_t *payload, size_t len,
+                             bool with_header);
+
 /* ---- Receive ----
  * The RX program sends only frame bytes. The end of a frame is seen as a run of idle MOSI
  * bytes, which cannot occur inside a frame. */

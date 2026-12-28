@@ -15,6 +15,7 @@ static struct {
     uint8_t  seq;
     uint32_t late;              /* the DMA passed the start of a frame before it was complete */
     uint32_t starved;           /* the ring ran empty between two frames */
+    bool     chip_builds;       /* the frame builder of the chip adds padding and FCS (ETH_CFG) */
 } eth_tx;
 
 static void eth_tx_update(void)
@@ -62,7 +63,9 @@ static void eth_put(const uint8_t *stream, uint32_t n)
 static void eth_send(const uint8_t *frame, uint32_t len)
 {
     static uint8_t stream[PEM_ETH_MAX_STREAM];
-    eth_put(stream, (uint32_t)pem_eth_build_tx(stream, SM_RMII_TX, &eth_tx.seq, frame, len));
+    eth_put(stream, (uint32_t)(eth_tx.chip_builds
+                                   ? pem_eth_build_payload(stream, SM_RMII_TX, &eth_tx.seq, frame, len, false)
+                                   : pem_eth_build_tx(stream, SM_RMII_TX, &eth_tx.seq, frame, len)));
 }
 
 /* size 0: 60 to 1514 bytes, mixed */

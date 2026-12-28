@@ -60,7 +60,7 @@ CSR_LINK_CTRL = 0x60       # [0] link_en; [1] mode; [3:2] sclk_sel; [5:4] miso_d
 CSR_LINK_TX_CFG = 0x61
 CSR_LINK_SM_CFG0 = 0x64
 CSR_LINK_SM_STATUS0 = 0x68
-CSR_LINK_RESERVED = 0x6D
+CSR_LINK_RESERVED = 0x6E   # 0x6D is ETH_CFG (frame builder)
 LINK_CTRL_RESET = 0x0020
 LINK_TX_CFG_RESET = 0x0104
 LINK_SM_CFG_RESET = 0x2004
@@ -304,7 +304,7 @@ async def test_link_csr(dut):
     assert (status & 0x4) == 0, f"sticky error set before the bad write, CORE_STATUS=0x{status:04x}"
     await write_csr(dut, CSR_LINK_RESERVED, 0xFFFF)
     status = await read_csr(dut, received, CSR_CORE_STATUS)
-    assert (status & 0x4) != 0, f"write to 0x6D should set the sticky error, CORE_STATUS=0x{status:04x}"
+    assert (status & 0x4) != 0, f"write to 0x6E should set the sticky error, CORE_STATUS=0x{status:04x}"
     reserved = await read_csr(dut, received, CSR_LINK_RESERVED)
     assert reserved == 0, f"0x6D should read 0, got 0x{reserved:04x}"
 

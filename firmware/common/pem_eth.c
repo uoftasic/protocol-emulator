@@ -29,6 +29,25 @@ uint32_t pem_eth_crc32(const uint8_t *data, size_t len)
         crc = crc >> 8 ^ table[0][(crc ^ *data++) & 0xFFu];
     return ~crc;
 }
+
+/* Two head bytes, then body, then tail, in records of up to 32 bytes for SM sm */
+static size_t put_records(uint8_t *out, uint8_t sm, uint8_t *seq, const uint8_t head[2],
+                          const uint8_t *body, size_t body_len, const uint8_t *tail, size_t tail_len)
+{
+    size_t total = 2 + body_len + tail_len, n = 0, left = 0;
+    for (size_t pos = 0; pos < total; pos++, left--) {
+        if (left == 0) {
+            uint8_t code = pem_code_for_len((uint32_t)(total - pos));
+            left = pem_len_from_code(code);
+            out[n++] = PEM_HDR(sm, code);
+            out[n++] = (uint8_t)(*seq + pos);
+        }
+        out[n++] = pos < 2 ? head[pos] : pos - 2 < body_len ? body[pos - 2] : tail[pos - 2 - body_len];
+    }
+    *seq = (uint8_t)(*seq + total);
+    return n;
+}
+
 size_t pem_eth_build_tx(uint8_t *out, uint8_t sm, uint8_t *seq, const uint8_t *frame, size_t len)
 {
     if (len > PEM_ETH_MAX_FRAME)
@@ -49,20 +68,25 @@ size_t pem_eth_build_tx(uint8_t *out, uint8_t sm, uint8_t *seq, const uint8_t *f
         tail[tail_len++] = (uint8_t)(crc >> 8 * i);
 
     /* The program reads the byte count minus 1 first, low byte first */
-    size_t count = body + tail_len, total = count + 2, n = 0, left = 0;
-    for (size_t pos = 0; pos < total; pos++, left--) {
-        if (left == 0) {
-            uint8_t code = pem_code_for_len((uint32_t)(total - pos));
-            left = pem_len_from_code(code);
-            out[n++] = PEM_HDR(sm, code);
-            out[n++] = (uint8_t)(*seq + pos);
-        }
-        out[n++] = pos == 0 ? (uint8_t)(count - 1)
-                 : pos == 1 ? (uint8_t)((count - 1) >> 8)
-                 : pos - 2 < body ? frame[pos - 2] : tail[pos - 2 - body];
-    }
-    *seq = (uint8_t)(*seq + total);
-    return n;
+    size_t count = body + tail_len;
+    uint8_t head[2] = {(uint8_t)(count - 1), (uint8_t)((count - 1) >> 8)};
+    return put_records(out, sm, seq, head, frame, body, tail, tail_len);
+}
+
+size_t pem_eth_build_header(uint8_t *out, uint8_t sm, uint8_t *seq, const uint8_t header[PEM_ETH_HDR_LEN])
+{
+    uint8_t head[2] = {0, PEM_ETH_PRE_LOAD >> 8};
+    return put_records(out, sm, seq, head, header, PEM_ETH_HDR_LEN, NULL, 0);
+}
+
+size_t pem_eth_build_payload(uint8_t *out, uint8_t sm, uint8_t *seq, const uint8_t *payload, size_t len,
+                             bool with_header)
+{
+    if (len > (with_header ? PEM_ETH_MAX_PAYLOAD : PEM_ETH_MAX_FRAME))
+        return 0;
+    uint16_t prefix = (uint16_t)(len | (with_header ? PEM_ETH_PRE_HDR : 0u));
+    uint8_t head[2] = {(uint8_t)prefix, (uint8_t)(prefix >> 8)};
+    return put_records(out, sm, seq, head, payload, len, NULL, 0);
 }
 
 void pem_eth_rx_init(pem_eth_rx_t *rx, uint8_t sm)

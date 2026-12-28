@@ -9,7 +9,7 @@ the reference for the MCU behaviour.
 | ---- | ------- |
 | `common/pem_link_proto.[ch]` | Protocol layer in plain C: records, MISO ring, MOSI parser, credit, NACK resend, watchdog |
 | `common/pem_programs.[ch]` | Core programs (UART, SPI and I2C master and slave, RMII, RGMII, MDIO) and their loader |
-| `common/pem_eth.[ch]` | Ethernet frames to link bytes and back: FCS, padding, framing; MDIO accesses |
+| `common/pem_eth.[ch]` | Ethernet frames to link bytes and back: FCS, padding, framing, or payloads for the frame builder of the chip; MDIO accesses |
 | `common/pem_net.[ch]` | Answers to ARP, ping and UDP echo requests |
 | `common/test_pem_link_proto.c` | PC unit test against a byte-level model of the PEm side |
 | `cosim/` | The protocol layer against the chip RTL |
@@ -270,6 +270,37 @@ quartus_stp -t ../../fpga/de1soc/hps/hps_pins.tcl
 
 The board echoes a frame only after it has all of it, and the MCU buffers two large answers. More data
 under way than in the test may be dropped. Tested with one link partner, one cable and one pair of boards.
+
+## Ethernet frames built on the chip (experiment)
+
+With ETH_CFG (CSR 0x6D) set, the chip builds the frames itself:
+[`pem_eth_frame`](../src/L1-PEm-system/L2-eth-frame/L2_ETH_FRAME.md) sits between the link and the
+TX core. The MCU sends a 2-byte prefix and the payload. The chip adds the byte count, a stored
+header (destination, source, EtherType), the padding to 60 bytes and the FCS. The RMII and RGMII
+programs are the same as above.
+
+```c
+write_csr(PEM_ETH_CFG_ADDR, PEM_ETH_CFG(SM_RMII_TX));
+n = pem_eth_build_header(out, SM_RMII_TX, &seq, header);              /* once: 14 bytes */
+n = pem_eth_build_payload(out, SM_RMII_TX, &seq, data, len, true);    /* header + data, up to 1500 */
+n = pem_eth_build_payload(out, SM_RMII_TX, &seq, frame, len, false);  /* a whole frame without FCS */
+```
+
+Command `N` is the same as `n`, but its answers go through the builder: the MCU no longer computes
+the FCS or the padding. Run `./net_test.ps1 -Build` for it. Received frames are still checked by the
+MCU.
+
+| Test | Result |
+| ---- | ------ |
+| Block test, L from 0 to 2047, with and without header, random stalls on both sides | Every byte as in the model with zlib's CRC |
+| Simulation, RMII and RGMII TX, 21 frames with and without header, two headers | Frames on the wire byte for byte correct; gap and TXD timing as without the builder |
+| Simulation, RGMII both ways, also inside the FPGA wrapper | No error |
+| Boards | **Not tested yet** |
+
+The lowest TX FIFO level in a frame was 2 of 8 instead of 4. This happens with short frames sent
+back to back. A 15-byte payload goes as a 16-byte and a 1-byte record, the next prefix gets a record
+of its own, and each record has a 2-byte header. For those few bytes the link delivers less than the
+line takes. The FIFO is full again in the padding, and it never ran empty.
 
 ## Results on the boards
 

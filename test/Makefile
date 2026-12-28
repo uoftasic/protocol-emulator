@@ -18,6 +18,7 @@ PROJECT_SOURCES = project.v \
 	L1-PEm-system/L2-PEm-link/pem_link_tx.sv \
 	L1-PEm-system/L2-PEm-link/pem_link_fifo.sv \
 	L1-PEm-system/L2-PEm-link/pem_link_csr.sv \
+	L1-PEm-system/L2-eth-frame/pem_eth_frame.sv \
 	L1-PEm-system/L2-uart-controller/uart-controller.sv \
 	L1-PEm-system/L2-PEm-engine/pem_engine.sv \
 	L1-PEm-system/L2-PEm-engine/L3-instruction-memory/pem_imem.sv \

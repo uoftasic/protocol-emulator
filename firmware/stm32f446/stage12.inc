@@ -2,7 +2,8 @@
  *
  * The Ethernet PHY of the FPGA board (KSZ9021RN) on the RGMII programs. The FPGA gets at its pins only
  * after fpga/de1soc/hps/hps_pins.tcl. The board then answers ARP, ping and UDP echo at net_host until
- * a character arrives on the console; net_test.ps1 is the other side. */
+ * a character arrives on the console; net_test.ps1 is the other side. With chip_builds the frame
+ * builder of the chip adds padding and FCS to the answers (command N); the MCU sends only the frame. */
 
 #include "pem_net.h"
 
@@ -118,9 +119,10 @@ static void net_serve(void)
               (long)hdr, (unsigned long)link_bad, (unsigned long)eth_rx.parser.bad_bytes);
 }
 
-static void stage12(void)
+static void stage12(bool chip_builds)
 {
-    print("== Stage 12: 10BASE-T through the PHY of the FPGA board, RGMII\n");
+    print("== Stage 12: 10BASE-T through the PHY of the FPGA board, RGMII%s\n",
+          chip_builds ? ", frames built on the chip" : "");
     spim_release();
     chip_reset();
     uint8_t at = pem_program_load(&pem_prog_rgmii_txc, SM_TXC, 0, write_imem, write_csr);
@@ -147,6 +149,8 @@ static void stage12(void)
     memset(&eth_tx, 0, sizeof eth_tx);
     memset(&net, 0, sizeof net);
     eth_tx.wr = ETH_GUARD;
+    eth_tx.chip_builds = chip_builds;
+    write_csr(PEM_ETH_CFG_ADDR, chip_builds ? PEM_ETH_CFG(SM_RMII_TX) : 0);
     pem_eth_rx_init(&eth_rx, SM_RMII_RX);
     spi_start();
     write_csr(PEM_CSR_LINK_CTRL, PEM_ETH_LINK_CTRL);
@@ -169,6 +173,8 @@ static void stage12(void)
     }
     idle_poll = NULL;
     write_csr(PEM_CSR_LINK_CTRL, PEM_ETH_LINK_CTRL & ~PEM_LINK_EN);
+    write_csr(PEM_ETH_CFG_ADDR, 0);
+    eth_tx.chip_builds = false;
     spi_stop();
     chip_reset();
 }

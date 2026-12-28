@@ -28,7 +28,8 @@ tt_um_uoftasic_protocol_emulator        project.v
     │   │       └── clock_divider       .../L4-PEm-core/clock_divider.sv
     │   └── gpio_mapping_table          L2-PEm-engine/L3-GPIO-mapping-table/gpio_mapping_table.sv
     ├── pem_link                        L2-PEm-link/pem_link*.sv
-    └── pem_link_csr                    L2-PEm-link/pem_link_csr.sv
+    ├── pem_link_csr                    L2-PEm-link/pem_link_csr.sv
+    └── pem_eth_frame                   L2-eth-frame/pem_eth_frame.sv
 ```
 
 The engine and UART are documented in
@@ -55,6 +56,10 @@ The engine and UART are documented in
   write rejects, and drives `pem_link`'s `cfg_*`, `sm_rst` and `clr_*` inputs.
   It reads `pem_link`'s `st_*` outputs. The register layout is in
   [L2_PEM_ENGINE.md](L2-PEm-engine/L2_PEM_ENGINE.md), "Link CSR layout".
+- **Ethernet frame builder.** `pem_eth_frame` sits on the link to core stream of the SM set in
+  ETH_CFG (0x6D). The register is held here, and the Link CSR bank does not see accesses to
+  0x6D. While ETH_CFG[0] is 0 the builder acts as a wire. See
+  [L2_ETH_FRAME.md](L2-eth-frame/L2_ETH_FRAME.md).
 - **Soft reset.** `o_soft_reset` from the engine resets the cores. In
   `pem_link_csr` it also holds every SM's link reset high for 1024 clocks.
 
@@ -171,7 +176,7 @@ After reset with all inputs at 0 (UART_RX held high), the pins read:
 | ---- | ------------- |
 | Programmer (`temp_uart_programmer`, TEMPORARY) | Driven by the temporary byte protocol above. Engine CSR and IMEM inputs come from it; no tie-offs remain. It is replaced once the programmer command framing is specified. |
 | Link IP (`pem_link`) | Real RTL in `L2-PEm-link/` (six files), configured through the Link CSRs. |
-| Link CSR bank, 0x60-0x6F | `pem_link_csr`, per the layout in `L2_PEM_ENGINE.md`. |
+| Link CSR bank, 0x60-0x6F | `pem_link_csr`, per the layout in `L2_PEM_ENGINE.md`, except 0x6D (ETH_CFG, in `pem_system`). |
 | `sm_rst` stretch | In `pem_link_csr`: 1024 clocks after `o_soft_reset`. |
 | LINK_DIAG sticky bits | In `pem_link_csr`: set by `o_tx_fallback_event` / `o_rx_drop_event`, write 1 to clear. |
 
@@ -190,7 +195,7 @@ top-level ports only.
 - `test_link_csr` reads the Link CSR reset values over the UART, sets
   LINK_CTRL[0] and checks that both SCLKs run at clk/4 on `uo_out[2:1]`,
   clears it and checks that they stop, and checks that a write to the reserved
-  address 0x6D sets CORE_STATUS[2].
+  address 0x6E sets CORE_STATUS[2] (0x6D is ETH_CFG, see below).
 - `test_link_echo_data_path` is a system test of the link data path. It loads
   a PULL / MOV ISR,OSR / PUSH / JMP echo program into core 0 over the UART,
   starts the core, and enables the link at clk/8. An MCU model on the SPI
@@ -211,6 +216,7 @@ Block-level tests for the blocks under this system:
 ```sh
 make -C test/block-level-tests/L2-uart-controller
 make -C test/block-level-tests/L2-pem-link-csr N=4
+make -C test/block-level-tests/L2-eth-frame
 make -C test/block-level-tests/L2-PEm-engine NUM_CORES=4
 make -C test/block-level-tests/L3-GPIO-mapping-table
 make -C test/block-level-tests/L3-PEm-core-array sim
