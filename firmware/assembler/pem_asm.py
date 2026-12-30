@@ -441,13 +441,17 @@ def make_bin(csr_writes, words):
     return bytes(data)
 
 
-def make_c_array(name, words):
+def make_c_array(name, csr_writes, words):
     name = re.sub(r"\W", "_", name, flags=re.ASCII)
     if name[0].isdigit():
         name = "_" + name
     lines = ["#include <stdint.h>", "", f"static const uint16_t {name}_words[] = {{"]
     for addr, word in enumerate(words):
         lines.append(f"    0x{word:04X},  /* {addr} */")
+    lines += ["};", "", "/* CSR writes in order: address, value */"]
+    lines.append(f"static const uint16_t {name}_csrs[][2] = {{")
+    for addr, value in csr_writes:
+        lines.append(f"    {{0x{addr:02X}, 0x{value:04X}}},")
     lines.append("};")
     return "\n".join(lines) + "\n"
 
@@ -485,7 +489,7 @@ def main():
         print(f"saved {base}.bin")
         if c_array:
             with open(base + ".h", "w") as f:
-                f.write(make_c_array(os.path.basename(base), words))
+                f.write(make_c_array(os.path.basename(base), csr_writes, words))
             print(f"saved {base}.h")
     except (AsmError, OSError, UnicodeDecodeError) as e:
         print(f"error: {e}")

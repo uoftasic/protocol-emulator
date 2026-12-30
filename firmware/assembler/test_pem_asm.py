@@ -245,10 +245,20 @@ def test_bin():
 
 
 def test_c_array():
-    text = make_c_array("uart-tx", [0x80A0, 0x0043])
-    assert "uint16_t uart_tx_words[] = {" in text
-    assert "0x80A0,  /* 0 */" in text
-    assert "0x0043,  /* 1 */" in text
+    text = make_c_array("uart-tx", [(0x2D, 0), (0x26, 0x01B2)], [0x80A0, 0x0043])
+    assert text == """#include <stdint.h>
+
+static const uint16_t uart_tx_words[] = {
+    0x80A0,  /* 0 */
+    0x0043,  /* 1 */
+};
+
+/* CSR writes in order: address, value */
+static const uint16_t uart_tx_csrs[][2] = {
+    {0x2D, 0x0000},
+    {0x26, 0x01B2},
+};
+"""
 
 
 def run(monkeypatch, *args):
@@ -266,7 +276,9 @@ def test_saved_files(tmp_path, monkeypatch):
     assert not (tmp_path / "wave.h").exists()
 
     assert run(monkeypatch, path, "--c-array") == 0
-    assert "wave_words" in (tmp_path / "wave.h").read_text()
+    header = (tmp_path / "wave.h").read_text()
+    assert "wave_words" in header
+    assert "wave_csrs" in header
 
 
 def test_nothing_saved_on_error(tmp_path, monkeypatch):

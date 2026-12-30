@@ -9,8 +9,8 @@ python firmware/assembler/pem_asm.py firmware/assembler/examples/square_wave.pem
 ```
 
 This saves `square_wave.bin` next to the `.pem`. It's the 4 byte UART programmer packets in the order they
-should be sent, instructions first and then the CSR writes. Add `--c-array` to also save the instructions as
-a C array in `square_wave.h` (for the STM32 code).
+should be sent, instructions first and then the CSR writes. Add `--c-array` to also save `square_wave.h` for
+the STM32 code. It has the instructions and the CSR writes as C arrays, in the same order as the `.bin`.
 
 Tests:
 
