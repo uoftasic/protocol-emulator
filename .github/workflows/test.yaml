@@ -30,6 +30,10 @@ jobs:
           make coverage
           python -m cocotb_tools.check_results results.xml
 
+      - name: Run assembler tests
+        if: success() || failure()
+        run: python -m pytest firmware/assembler
+
       - name: Test Summary
         uses: test-summary/action@v2.6
         with:
