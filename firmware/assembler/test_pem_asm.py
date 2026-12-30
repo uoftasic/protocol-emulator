@@ -1,12 +1,15 @@
 # run with: python -m pytest firmware/assembler
 
 import os
+import shutil
+import sys
 
 import pytest
 
-from pem_asm import AsmError, assemble
+from pem_asm import AsmError, assemble, main, make_bin, make_c_array
 
 HERE = os.path.dirname(__file__)
+SQUARE_WAVE = os.path.join(HERE, "examples", "square_wave.pem")
 
 
 def asm(text, sideset=0):
@@ -17,7 +20,7 @@ def asm(text, sideset=0):
 
 def test_square_wave():
     # expected values are from HPG 7.1
-    with open(os.path.join(HERE, "examples", "square_wave.pem")) as f:
+    with open(SQUARE_WAVE) as f:
         csr_writes, words = assemble(f.read())
     assert words == [0xB342, 0xA342]
     assert csr_writes == [(0x26, 0x0038), (0x2D, 0x0107), (0x23, 0x0420), (0x2C, 0x0000), (0x0E, 0x0027)]
@@ -128,6 +131,8 @@ def test_csr():
     CORE3.PIN_DIR = 0b1111
     PHY_MAP[17] = map(3, 7)
     CORE0.PIN_CTRL = pinctrl(0, 0, 5)
+    CORE1.PIN_CTRL = 0
+    CORE3.PIN_CTRL = 0
     CORE_CTRL = 1
     [0x24] = 0xF
     .text
@@ -137,7 +142,7 @@ def test_csr():
     nop
     """)
     assert csr_writes == [(0x36, 0x18), (0x56, 0xFFFF), (0x23, 0x420), (0x2C, 1), (0x5F, 0xF),
-                          (0x19, 0x3F), (0x2D, 0x50), (0x01, 1), (0x24, 0xF)]
+                          (0x19, 0x3F), (0x2D, 0x50), (0x3D, 0), (0x5D, 0), (0x01, 1), (0x24, 0xF)]
 
 
 def test_max_program_size():
@@ -206,5 +211,77 @@ def test_sideset_errors():
         asm("nop side 0 [16]", sideset=1)
     with pytest.raises(AsmError, match="side must be"):
         asm("nop side 2", sideset=1)
-    with pytest.raises(AsmError, match="needs a PIN_CTRL"):
-        assemble(".text sideset=1\nnop side 1")
+
+
+def test_pin_ctrl_added():
+    # core 0 already sets it, core 1 doesn't. has to come before core 1 is started
+    csr_writes, _ = assemble("""
+    .csr
+    CORE0.PIN_CTRL = pinctrl(0, 0, 3)
+    CORE_CTRL = 1
+    CORE1.SM_CTRL = 2
+    .text
+    nop
+    """)
+    assert csr_writes == [(0x2D, 0x30), (0x01, 1), (0x3D, 0), (0x30, 2)]
+
+
+def test_pin_ctrl_missing():
+    # can't guess the side-set pins so these are errors
+    with pytest.raises(AsmError, match="CORE1 needs a PIN_CTRL"):
+        assemble(".csr\nCORE0.PIN_CTRL = pinctrl(0, 1, 0)\nCORE1.X = 1\n.text sideset=1\nnop side 0")
+    with pytest.raises(AsmError, match="no core is set up"):
+        assemble(".text\nnop")
+
+
+def test_bin():
+    csr_writes, words = assemble(".csr\nCORE0.CLKDIV = div(3.5)\n.text\nset x, 7\nnop [3]")
+    assert make_bin(csr_writes, words) == bytes([
+        0x11, 0x00, 0xE0, 0x27,
+        0x11, 0x01, 0xA3, 0x42,
+        0xC1, 0x2D, 0x00, 0x00,
+        0xC1, 0x26, 0x00, 0x38,
+    ])
+
+
+def test_c_array():
+    text = make_c_array("uart-tx", [0x80A0, 0x0043])
+    assert "uint16_t uart_tx_words[] = {" in text
+    assert "0x80A0,  /* 0 */" in text
+    assert "0x0043,  /* 1 */" in text
+
+
+def run(monkeypatch, *args):
+    monkeypatch.setattr(sys, "argv", ["pem_asm.py", *args])
+    return main()
+
+
+def test_saved_files(tmp_path, monkeypatch):
+    path = str(tmp_path / "wave.pem")
+    shutil.copy(SQUARE_WAVE, path)
+
+    assert run(monkeypatch, path) == 0
+    assert (tmp_path / "wave.bin").read_bytes().hex(" ", 4) == \
+        "1100b342 1101a342 c1260038 c12d0107 c1230420 c12c0000 c10e0027"
+    assert not (tmp_path / "wave.h").exists()
+
+    assert run(monkeypatch, path, "--c-array") == 0
+    assert "wave_words" in (tmp_path / "wave.h").read_text()
+
+
+def test_nothing_saved_on_error(tmp_path, monkeypatch):
+    path = tmp_path / "bad.pem"
+    path.write_text(".text\nset x, 99")
+    assert run(monkeypatch, str(path)) == 1
+    assert not (tmp_path / "bad.bin").exists()
+
+
+def test_bad_arguments(tmp_path, monkeypatch):
+    assert run(monkeypatch) == 1
+    assert run(monkeypatch, "--carray") == 1
+    # don't overwrite the input
+    path = str(tmp_path / "wave.bin")
+    shutil.copy(SQUARE_WAVE, path)
+    assert run(monkeypatch, path) == 1
+    with open(path) as f, open(SQUARE_WAVE) as original:
+        assert f.read() == original.read()

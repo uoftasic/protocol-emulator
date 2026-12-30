@@ -8,6 +8,10 @@ Run it from the top of the repo:
 python firmware/assembler/pem_asm.py firmware/assembler/examples/square_wave.pem
 ```
 
+This saves `square_wave.bin` next to the `.pem`. It's the 4 byte UART programmer packets in the order they
+should be sent, instructions first and then the CSR writes. Add `--c-array` to also save the instructions as
+a C array in `square_wave.h` (for the STM32 code).
+
 Tests:
 
 ```
@@ -16,7 +20,9 @@ python -m pytest firmware/assembler
 
 Notes:
 
-- It only prints the result for now, the output file format isn't decided yet
-- PIN_CTRL is only written if the program sets it
+- The `.bin` only loads the program. Whatever sends it has to reset the cores before, then check for errors
+  and start the cores after (HPG section 5)
+- If a core is set up without PIN_CTRL, the assembler writes 0 to it so it doesn't keep the old side-set count.
+  With sideset 1 or 2 it's an error instead
 - If sideset is 1 or 2, every instruction needs a `side`
 - Labels go on their own line

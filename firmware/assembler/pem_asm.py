@@ -1,12 +1,18 @@
 # PEm assembler
-# usage: python pem_asm.py program.pem
+# usage: python pem_asm.py program.pem [--c-array]
 #
+# saves program.bin (and program.h with --c-array) next to the input file
 # Encodings are from the HPG (hardware programming guide)
 
+import os
 import re
 import sys
 
 MAX_WORDS = 32
+
+# UART programmer commands, see L2_PROGRAMMER.md
+CMD_IMEM_WR = 0x11
+CMD_CSR_WR = 0xC1
 
 
 class AsmError(Exception):
@@ -310,6 +316,28 @@ def check_csr(addr, value, sideset):
             raise AsmError("side-set goes past lane 7")
 
 
+def add_pin_ctrl(csr_writes, sideset):
+    # restarting a core doesn't clear PIN_CTRL, so without this a program could end up
+    # with the side-set count of whatever ran before it
+    cores = sorted({(addr - 0x20) // 16 for addr, _ in csr_writes if core_reg(addr)})
+    if not cores:
+        raise AsmError("no core is set up in .csr, need at least one CORE<n> setting")
+
+    addrs = [addr for addr, _ in csr_writes]
+    for core in cores:
+        pin_ctrl = 0x2D + 16 * core
+        if pin_ctrl in addrs:
+            continue
+        if sideset > 0:
+            raise AsmError(f"CORE{core} needs a PIN_CTRL because .text has sideset={sideset}")
+        # has to go before the core's other writes, in case one of them starts it
+        base = 0x20 + 16 * core
+        first = 0
+        while not base <= csr_writes[first][0] < base + 16:
+            first += 1
+        csr_writes.insert(first, (pin_ctrl, 0))
+
+
 def add_name(names, name, value):
     if not re.fullmatch(r"[A-Za-z_]\w*", name):
         raise AsmError(f"'{name}' is not a valid name")
@@ -393,33 +421,75 @@ def assemble(source):
         for num, line in instructions:
             words.append(encode_line(line, labels, sideset))
 
-        if sideset > 0 and not any(core_reg(addr) == "PIN_CTRL" for addr, _ in csr_writes):
+        if instructions:
             num = text_line
-            raise AsmError("sideset needs a PIN_CTRL in .csr")
+            add_pin_ctrl(csr_writes, sideset)
     except AsmError as e:
         raise AsmError(f"line {num}: {e}")
 
     return csr_writes, words
 
 
+def make_bin(csr_writes, words):
+    # 4 bytes per packet: command, address, data high, data low
+    # instructions go first because the chip ignores them once a core is running
+    data = []
+    for addr, word in enumerate(words):
+        data += [CMD_IMEM_WR, addr, word >> 8, word & 0xFF]
+    for addr, value in csr_writes:
+        data += [CMD_CSR_WR, addr, value >> 8, value & 0xFF]
+    return bytes(data)
+
+
+def make_c_array(name, words):
+    name = re.sub(r"\W", "_", name, flags=re.ASCII)
+    if name[0].isdigit():
+        name = "_" + name
+    lines = ["#include <stdint.h>", "", f"static const uint16_t {name}_words[] = {{"]
+    for addr, word in enumerate(words):
+        lines.append(f"    0x{word:04X},  /* {addr} */")
+    lines.append("};")
+    return "\n".join(lines) + "\n"
+
+
 def main():
-    if len(sys.argv) != 2:
-        print("usage: python pem_asm.py program.pem")
+    args = sys.argv[1:]
+    c_array = "--c-array" in args
+    if c_array:
+        args.remove("--c-array")
+    if len(args) != 1 or args[0].startswith("-"):
+        print("usage: python pem_asm.py program.pem [--c-array]")
         return 1
+
+    path = args[0]
+    base, ext = os.path.splitext(path)
+    if ext.lower() in (".bin", ".h"):
+        print(f"error: {path} would get overwritten by the output, rename it to .pem")
+        return 1
+
     try:
-        with open(sys.argv[1], encoding="utf-8-sig") as f:
+        with open(path, encoding="utf-8-sig") as f:
             csr_writes, words = assemble(f.read())
+        if c_array and not words:
+            raise AsmError("no instructions to put in the C array")
+
+        print("CSR writes:")
+        for addr, value in csr_writes:
+            print(f"  0x{addr:02X} = 0x{value:04X}")
+        print(f"Instructions ({len(words)}/{MAX_WORDS}):")
+        for addr, word in enumerate(words):
+            print(f"  {addr:2}: 0x{word:04X}")
+
+        with open(base + ".bin", "wb") as f:
+            f.write(make_bin(csr_writes, words))
+        print(f"saved {base}.bin")
+        if c_array:
+            with open(base + ".h", "w") as f:
+                f.write(make_c_array(os.path.basename(base), words))
+            print(f"saved {base}.h")
     except (AsmError, OSError, UnicodeDecodeError) as e:
         print(f"error: {e}")
         return 1
-
-    # TODO: write an output file once we decide the format
-    print("CSR writes:")
-    for addr, value in csr_writes:
-        print(f"  0x{addr:02X} = 0x{value:04X}")
-    print(f"Instructions ({len(words)}/{MAX_WORDS}):")
-    for addr, word in enumerate(words):
-        print(f"  {addr:2}: 0x{word:04X}")
     return 0
 
 
