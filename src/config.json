@@ -15,8 +15,8 @@
   "//": "Users have reported that values up to 80 worked well for them.",
   "PL_TARGET_DENSITY_PCT": 58,
 
-  "//": "Routability-driven global placement stops with GRT-0010 (an instance not placed) on this design.",
-  "PL_ROUTABILITY_DRIVEN": 0,
+  "//": "Synthesis also reads the sg13cmos5l_io liberty, and ABC can map buffers to IO pad cells, which placement never places.",
+  "EXTRA_EXCLUDED_CELLS": ["sg13cmos5l_IOPad*"],
 
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 20ns == 50MHz.",
