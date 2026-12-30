@@ -4,11 +4,11 @@
 The Tiny Tapeout wrapper `tt_um_uoftasic_protocol_emulator`
 ([project.v](../project.v)) instantiates it and maps the Tiny Tapeout pins
 onto its ports. `pem_system` holds the reset synchroniser, the host programmer
-UART, the temporary UART programmer, the L2 engine, and the PEm Link block.
+UART, the programmer (`pem_programmer`), the L2 engine, and the PEm Link block.
 
-The Link is a placeholder in this revision. The temporary programmer gives the
-host a way to read and write engine CSRs and IMEM over the UART, so those are
-observable at the pins. See "Temporary programmer" below.
+The Link is a placeholder in this revision. The programmer gives the host a way
+to read and write engine CSRs and IMEM over the UART, so those are observable at
+the pins. See "Programmer" below.
 
 ## Hierarchy
 
@@ -16,7 +16,7 @@ observable at the pins. See "Temporary programmer" below.
 tt_um_uoftasic_protocol_emulator        project.v
 └── pem_system                          L1-PEm-system/pem_system.sv
     ├── uart_controller                 L2-uart-controller/uart-controller.sv
-    ├── temp_uart_programmer (TEMPORARY) L2-temp-programmer/temp_uart_programmer.sv
+    ├── pem_programmer (u_prog)         L2-programmer/pem_programmer.sv
     ├── pem_engine                      L2-PEm-engine/pem_engine.sv
     │   ├── pem_imem                    L2-PEm-engine/L3-instruction-memory/pem_imem.sv
     │   ├── pem_core_array              L2-PEm-engine/L3-PEm-core-array/pem_core_array.sv
@@ -34,11 +34,11 @@ The engine and UART are documented in
 
 - **Programmer UART.** `uart_controller` is on the UART pins at 50 MHz,
   115200 baud, 8N1. It receives on `UART_RX` and transmits on `UART_TX`.
-- **Temporary programmer.** `temp_uart_programmer` turns UART bytes into engine
-  CSR and IMEM accesses and sends CSR read replies back on the UART. See
-  "Temporary programmer" below.
-- **Engine.** The programmer CSR and IMEM ports are driven by the temporary
-  programmer. The engine's PHY ports go to the 18 PHY pins.
+- **Programmer.** `pem_programmer` (`u_prog`) turns UART packets into engine CSR
+  and IMEM accesses and sends a 4-byte reply for each packet on the UART. See
+  "Programmer" below.
+- **Engine.** The programmer CSR and IMEM ports drive the engine. The engine's
+  PHY ports go to the 18 PHY pins.
 - **Link.** The engine's FIFO endpoints connect to `pem_link` with the
   direction swap the engine requires (the Link RX side takes the engine's
   `i_tx_fifo_*`, the Link TX side drives `o_rx_fifo_*`). The Link SPI pins
@@ -95,42 +95,29 @@ output-only, `11` bidirectional.
 | uio[6] | PHY16 | bidir | `11` | Engine PHY pin 16. |
 | uio[7] | PHY17 | bidir | `11` | Engine PHY pin 17. |
 
-## Temporary programmer
+## Programmer
 
-`temp_uart_programmer` ([temp_uart_programmer.sv](L2-temp-programmer/temp_uart_programmer.sv))
-is a **TEMPORARY** placeholder. It gives the host a way to exercise the engine
-over the UART until the programmer command framing is specified. It will be
-replaced then, so do not build on this byte protocol beyond bring-up.
+`pem_programmer` ([pem_programmer.sv](L2-programmer/pem_programmer.sv)), instance
+`u_prog`, turns UART packets into engine CSR and IMEM accesses. Each packet is 4
+bytes (`CMD, ADDR, DATA_HI, DATA_LO`) and gets a 4-byte reply. The command table,
+reply format, timeout and host rules are in
+[L2_PROGRAMMER.md](L2-programmer/L2_PROGRAMMER.md). This section covers only the
+hookup in `pem_system`, which follows the Hookup table there.
 
-Bytes arrive on the UART RX (`ui_in[0]`, 115200 baud, 8N1, LSB first). Fields
-are one byte each, and 16-bit data is high byte first:
-
-| Command | Bytes received | Effect |
-| ------- | -------------- | ------ |
-| CSR write | `0x01, addr, data_hi, data_lo` | One-cycle CSR write of `{data_hi, data_lo}` to `addr`. |
-| CSR read | `0x02, addr` | Reads `addr` and sends two UART TX bytes: `data_hi`, then `data_lo`. |
-| IMEM write | `0x03, addr, data_hi, data_lo` | One-cycle IMEM write of `{data_hi, data_lo}` to `addr[4:0]`. |
-
-Any other command byte is ignored. There is no timeout, so a partial command
-waits for its remaining bytes. RX bytes that arrive while a read reply is being
-sent are dropped.
-
-The FSM is idle, then one of: CSR write (addr, hi, lo, then the write pulse),
-CSR read (addr, capture, reply hi, reply lo), or IMEM write (addr, hi, lo, then
-the write pulse). Each reply byte waits for `i_tx_busy` to rise and fall before
-the next byte is sent.
-
-Engine timing that the bridge relies on:
-
-- CSR readback is combinational from `i_csr_addr` with no side effects
-  (`pem_engine.sv`, the `o_csr_dout` `always_comb`). The read is captured in the
-  cycle after the address is loaded, and the address is held.
-- A CSR write is accepted on the edge where `i_csr_wren` is high.
-- An IMEM write is dropped when a core bank (0x20-0x5F) is addressed
-  (`pem_engine.sv`, `i_write_allowed`). The bridge sets `o_csr_addr` to 0x00
-  (CAPABILITIES) with the IMEM write pulse, so an earlier core-bank read or
-  write cannot drop it. IMEM writes are also dropped unless the cores are halted
-  (the engine's write gate).
+- **Reset.** `rst_n` is `!rst`. `soft_rst` is tied to 0, so a host write to the
+  engine's soft-reset CSR still gets its reply.
+- **UART RX.** `uart_rx_valid` and `uart_rx_data` come from `o_rx_ready` and
+  `o_rx_data` of `uart_controller`. `uart_rx_ready` is left open.
+- **UART TX.** `uart_tx_valid` and `uart_tx_data` drive `i_tx_en` and
+  `i_tx_data`. `uart_tx_ready` is `!o_tx_busy`.
+- **Engine CSR bus.** `csr_addr`, `csr_din` and `csr_we` drive the engine's
+  `i_csr_addr`, `i_csr_din` and `i_csr_wren`. `csr_dout` is the engine's
+  `o_csr_dout`. `csr_re` is not used, because the engine has no read strobe.
+- **Engine IMEM bus.** `imem_addr`, `imem_din` and `imem_we` drive the engine's
+  `i_imem_*`. `imem_dout` is tied to 0, because the engine has no IMEM read port,
+  so IMEM_RD is NACKed.
+- **Debug.** `pkt_timeout` and `bad_cmd` are one-cycle pulses. They are not
+  connected outside `pem_system`.
 
 ## Reset
 
@@ -157,7 +144,7 @@ After reset with all inputs at 0 (UART_RX held high), the pins read:
 
 | Item | Current state |
 | ---- | ------------- |
-| Programmer (`temp_uart_programmer`, TEMPORARY) | Driven by the temporary byte protocol above. Engine CSR and IMEM inputs come from it; no tie-offs remain. It is replaced once the programmer command framing is specified. |
+| Programmer (`pem_programmer`) | Connected as described above. Its CSR and IMEM ports drive the engine. `imem_dout` is tied to 0 because the engine has no IMEM read port. |
 | Link IP (`pem_link`) | `L2-PEm-link/pem_link_stub.sv` has the real port list with every output tied to 0. Replace it with the delivered RTL. |
 | Link CSR bank, 0x60-0x6F | Not implemented. The Link CSR readback and error inputs are tied to 0, so every read returns 0 with no error. |
 | `sm_rst` stretch | Not implemented. `o_soft_reset` is not held for a MISO byte time. |
@@ -170,11 +157,12 @@ top-level ports only.
 
 - `test_project` holds reset for 10 cycles at 50 MHz, releases it, waits 10
   more cycles, and checks the idle pin levels listed above.
-- `test_temp_programmer_csr` drives UART frames on `ui_in[0]` and decodes
-  `uo_out[0]`. It sends an unknown command byte (ignored), reads CAPABILITIES
-  (expected 0x0F13 for NUM_CORES=4, NUM_PHY=18), writes core 0 WRAP (0x23) with
-  0xF456, and reads it back as 0x0456. It also checks that CORE_STATUS has no
-  sticky error and that the cores are halted.
+- `test_programmer_csr` sends 4-byte packets on `ui_in[0]` and decodes
+  `uo_out[0]`. It checks a PING reply (`A5 5A 50 45`), a NACK for an unknown
+  command (`EE 23 00 7F`, with WRAP unchanged), a CAPABILITIES read (expected
+  0x0F13 for NUM_CORES=4, NUM_PHY=18), a write of 0xF456 to core 0 WRAP (0x23)
+  with its echo, and a read-back of 0x0456. It also checks that CORE_STATUS has
+  no sticky error and that the cores are halted.
 
 ```sh
 make -C test sim                       # top-level RTL tests only
@@ -186,6 +174,7 @@ Block-level tests for the blocks under this system:
 
 ```sh
 make -C test/block-level-tests/L2-uart-controller
+make -C test/block-level-tests/L2-programmer
 make -C test/block-level-tests/L2-PEm-engine NUM_CORES=4
 make -C test/block-level-tests/L3-GPIO-mapping-table
 make -C test/block-level-tests/L3-PEm-core-array sim

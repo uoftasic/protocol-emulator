@@ -178,9 +178,9 @@ The engine exposes the Link side as ports. L1-PEm-system must supply the rest:
    bits do not set CORE_STATUS[2].
 5. **Synchronized reset.** Drive `rst` from a flop output.
 
-The UART programmer adapter (framing, IMEM write sequence, CSR packets) sits in
-L1, above this block. L1 currently drives these ports from a temporary
-byte-level bridge (`temp_uart_programmer`); see `L1_PEM_SYSTEM.md`.
+The programmer (`pem_programmer`, in `L2-programmer/`) sits in L1, above this
+block. It drives these ports from UART packets. See `L2_PROGRAMMER.md` for the
+protocol and `L1_PEM_SYSTEM.md` for the hookup.
 
 ## Tests
 

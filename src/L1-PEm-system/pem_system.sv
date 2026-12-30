@@ -6,7 +6,7 @@
 //   * PHY pins        <-> pem_engine GPIO mapping table (i_phy_in / o_phy_out / o_phy_outen)
 //   * SPI pins        <-> pem_link (stub until the PEm Link IP is delivered)
 //   * pem_link        <-> pem_engine core-array TX/RX FIFOs (direction swap, see below)
-//   * UART            -> uart_controller -> temp_uart_programmer (TEMPORARY) -> engine CSR/IMEM ports
+//   * UART            -> uart_controller -> pem_programmer (u_prog) -> engine CSR/IMEM ports
 //
 // Resets
 //   * i_rst_n is the raw Tiny Tapeout reset (active low, asynchronous to clk).
@@ -54,18 +54,21 @@ module pem_system #(
 
     // -------------------- Internal signals --------------------
 
-    // Engine programmer side (driven by the temporary programmer, u_prog)
+    // Engine programmer side (driven by pem_programmer, u_prog)
     logic [15:0]                eng_csr_dout;
     logic                       eng_all_cores_halted;
 
     logic [7:0]                 prog_csr_addr;
     logic [15:0]                prog_csr_din;
     logic                       prog_csr_wren;
+    logic                       prog_csr_re;       // unused: the engine has no read strobe
     logic [4:0]                 prog_imem_addr;
     logic [15:0]                prog_imem_din;
     logic                       prog_imem_wren;
+    logic                       prog_pkt_timeout;  // debug pulse, unused
+    logic                       prog_bad_cmd;      // debug pulse, unused
 
-    // UART TX request from the temporary programmer
+    // UART TX request from pem_programmer
     logic [7:0]                 prog_tx_data;
     logic                       prog_tx_en;
 
@@ -95,11 +98,11 @@ module pem_system #(
     // UART
     logic                       uart_tx_busy;
     logic [7:0]                 uart_rx_data;
-    logic                       uart_rx_ready;
+    logic                       uart_rx_valid;     // one-clock pulse: uart_rx_data is valid
 
     // -------------------- PEm engine --------------------
 
-    // Programmer CSR and IMEM ports are driven by the temporary UART programmer (u_prog).
+    // Programmer CSR and IMEM ports are driven by pem_programmer (u_prog).
     // Link CSR bank is stubbed: i_link_csr_dout and i_link_csr_error are tied off.
     pem_engine #(
         .NUM_CORES (NUM_CORES),
@@ -207,33 +210,42 @@ module pem_system #(
         .o_tx_busy  (uart_tx_busy),
 
         .o_rx_data  (uart_rx_data),
-        .o_rx_ready (uart_rx_ready)
+        .o_rx_ready (uart_rx_valid)
     );
 
-    // -------------------- Temporary programmer --------------------
+    // -------------------- Programmer --------------------
 
-    // TEMPORARY: UART byte protocol to engine CSR/IMEM accesses. It is a placeholder
-    // until the programmer command framing is specified; see the module header in
-    // L2-temp-programmer/temp_uart_programmer.sv.
-    temp_uart_programmer u_prog (
-        .clk         (clk),
-        .rst         (rst),
+    // Host packets over the UART: CMD, ADDR, DATA_HI, DATA_LO, each answered with a
+    // 4-byte reply. Protocol: L2-programmer/L2_PROGRAMMER.md. Default parameters.
+    // soft_rst is tied off: the engine's soft reset must not flush the reply that
+    // caused it. uart_rx_ready is left open. imem_dout is tied to 0 because the
+    // engine has no IMEM read port, so IMEM_RD is NACKed.
+    pem_programmer u_prog (
+        .clk           (clk),
+        .rst_n         (!rst),
+        .soft_rst      (1'b0),
 
-        .i_rx_data   (uart_rx_data),
-        .i_rx_ready  (uart_rx_ready),
+        .uart_rx_data  (uart_rx_data),
+        .uart_rx_valid (uart_rx_valid),
+        .uart_rx_ready (),
 
-        .o_tx_data   (prog_tx_data),
-        .o_tx_en     (prog_tx_en),
-        .i_tx_busy   (uart_tx_busy),
+        .uart_tx_data  (prog_tx_data),
+        .uart_tx_valid (prog_tx_en),
+        .uart_tx_ready (!uart_tx_busy),
 
-        .o_csr_addr  (prog_csr_addr),
-        .o_csr_din   (prog_csr_din),
-        .o_csr_wren  (prog_csr_wren),
-        .i_csr_dout  (eng_csr_dout),
+        .imem_addr     (prog_imem_addr),
+        .imem_din      (prog_imem_din),
+        .imem_we       (prog_imem_wren),
+        .imem_dout     (16'd0),
 
-        .o_imem_addr (prog_imem_addr),
-        .o_imem_din  (prog_imem_din),
-        .o_imem_wren (prog_imem_wren)
+        .csr_addr      (prog_csr_addr),
+        .csr_din       (prog_csr_din),
+        .csr_we        (prog_csr_wren),
+        .csr_re        (prog_csr_re),
+        .csr_dout      (eng_csr_dout),
+
+        .pkt_timeout   (prog_pkt_timeout),
+        .bad_cmd       (prog_bad_cmd)
     );
 
     // -------------------- Unused outputs --------------------
@@ -242,6 +254,7 @@ module pem_system #(
                      eng_tx_fallback_event, eng_rx_drop_event,
                      eng_link_csr_addr, eng_link_csr_din, eng_link_csr_wren,
                      link_st_hdr_err, link_st_nack_cnt, link_st_rx_level, link_st_tx_level,
+                     prog_csr_re, prog_pkt_timeout, prog_bad_cmd,
                      1'b0};
 
 endmodule

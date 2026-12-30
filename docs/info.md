@@ -11,7 +11,7 @@ You can also include images in this folder and reference them in the markdown. E
 
 The Protocol Emulator is a configurable hardware peripheral that emulates multiple communication protocols using dedicated state machines. It runs from a 50 MHz clock.
 
-- **Host programmer (UART):** a UART at 115200 baud, 8N1, is used by a host to program the emulator. The command framing is not defined yet, so the programmer path is tied off in this revision and only reset and idle behaviour is observable.
+- **Host programmer (UART):** a UART at 115200 baud, 8N1, is used by a host to program the emulator. Each command is a 4-byte packet (command, address, data high, data low) and gets a 4-byte reply.
 - **MCU link (SPI master):** the emulator is the SPI master to the MCU. It drives the SCLK and MOSI lines and reads MISO. The link block is a placeholder in this revision, so its pins are held low.
 - **Protocol cores:** four protocol-emulation cores run their own programs from a shared instruction memory. Bytes are exchanged with the MCU link through FIFOs.
 - **PHY pins:** 18 configurable pins are routed to the cores' virtual pins through the GPIO mapping table. Six are input-only, four are output-only, and eight are bidirectional.

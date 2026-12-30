@@ -6,26 +6,32 @@
 test_project checks reset and idle pin levels. The UART RX (ui_in[0]) is held
 idle-high and the pins are checked after reset.
 
-test_temp_programmer_csr drives the TEMPORARY UART-to-CSR bridge
-(L2-temp-programmer/temp_uart_programmer.sv) at 115200 baud on ui_in[0] and
-decodes the UART TX on uo_out[0]. It reads CAPABILITIES and writes and reads
-back core 0 WRAP. Both tests use only top-level ports, so they run against the
-gate-level netlist too (GATES=yes).
+test_programmer_csr sends 4-byte packets (CMD, ADDR, DATA_HI, DATA_LO) to
+pem_programmer at 115200 baud on ui_in[0] and decodes the UART TX on uo_out[0].
+Every packet gets a 4-byte reply. The protocol is in
+L2-programmer/L2_PROGRAMMER.md. Both tests use only top-level ports, so they run
+against the gate-level netlist too (GATES=yes).
 """
 
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, RisingEdge
 
-# 50 MHz system clock, 115200 baud UART (8N1, LSB first)
+# 50 MHz system clock, 115200 baud UART (8N1, LSB first). CLKS_PER_BIT matches
+# pem_system (CLK_PER_BIT = 434). The frame and the mid-bit sampling are the same
+# as in the block test, which runs at 16 clocks per bit.
 CLK_PERIOD_NS = 20
 CLKS_PER_BIT = 434
-REPLY_TIMEOUT_CLKS = 200_000  # a 2-byte reply takes about 8.7k clocks
+BYTE_CLKS = 10 * CLKS_PER_BIT
+REPLY_TIMEOUT_CLKS = 200_000  # a 4-byte reply takes about 17.4k clocks
 
-# Temporary programmer byte protocol
-CMD_CSR_WRITE = 0x01
-CMD_CSR_READ = 0x02
-UNKNOWN_CMD = 0x7F  # not a command; must be ignored
+# Programmer packet protocol (L2-programmer/L2_PROGRAMMER.md, pem_prog_pkg.sv)
+CMD_PING = 0xA5
+CMD_CSR_RD = 0xC0
+CMD_CSR_WR = 0xC1
+CMD_IMEM_WR = 0x11
+CMD_UNKNOWN = 0x7F  # not a command: NACKed with 0xEE, and nothing is done
+RSP_NACK = 0xEE
 
 # CAPABILITIES (pem_engine.sv): {4'd0, 3'd7, NUM_PHY-1 [4:0], NUM_CORES-1 [3:0]}
 NUM_CORES = 4
@@ -87,19 +93,25 @@ async def wait_for_bytes(dut, received, count):
     raise AssertionError(f"timed out waiting for {count} UART reply bytes, got {received}")
 
 
-async def write_csr(dut, addr, value):
-    for byte in (CMD_CSR_WRITE, addr, (value >> 8) & 0xFF, value & 0xFF):
-        await send_uart_byte(dut, byte)
+def frame(cmd, addr, data=0):
+    """The 4 bytes of a packet, or of its reply, in wire order."""
+    return (cmd, addr, (data >> 8) & 0xFF, data & 0xFF)
 
 
-async def read_csr(dut, received, addr):
+async def transact(dut, received, cmd, addr, data=0):
+    """Send one packet and return its 4-byte reply as a tuple.
+
+    Also checks that nothing follows the reply: an extra byte would arrive in the
+    time waited here.
+    """
     received.clear()
-    await send_uart_byte(dut, CMD_CSR_READ)
-    await send_uart_byte(dut, addr)
-    await wait_for_bytes(dut, received, 2)
-    assert len(received) == 2, f"expected 2 reply bytes, got {received}"
+    for byte in frame(cmd, addr, data):
+        await send_uart_byte(dut, byte)
+    await wait_for_bytes(dut, received, 4)
+    await ClockCycles(dut.clk, 2 * BYTE_CLKS)
+    assert len(received) == 4, f"expected a 4-byte reply, got {received}"
     assert all(isinstance(b, int) for b in received), f"bad reply bytes {received}"
-    return (received[0] << 8) | received[1]
+    return tuple(received)
 
 
 @cocotb.test()
@@ -141,7 +153,7 @@ async def test_project(dut):
 
 
 @cocotb.test()
-async def test_temp_programmer_csr(dut):
+async def test_programmer_csr(dut):
     dut._log.info("Start")
 
     clock = Clock(dut.clk, CLK_PERIOD_NS, unit="ns")
@@ -161,22 +173,36 @@ async def test_temp_programmer_csr(dut):
     received = []
     cocotb.start_soon(uart_tx_monitor(dut, received))
 
-    # Unknown command bytes are ignored: the next read must still be correct
-    await send_uart_byte(dut, UNKNOWN_CMD)
+    dut._log.info("PING")
+    reply = await transact(dut, received, CMD_PING, 0x5A)
+    assert reply == frame(CMD_PING, 0x5A, 0x5045), f"PING reply should end in 'PE', got {reply}"
 
     dut._log.info("Read CAPABILITIES")
-    cap = await read_csr(dut, received, CSR_CAPABILITIES)
-    assert cap == EXPECTED_CAPABILITIES, (
-        f"CAPABILITIES should be 0x{EXPECTED_CAPABILITIES:04x}, got 0x{cap:04x}"
+    reply = await transact(dut, received, CMD_CSR_RD, CSR_CAPABILITIES)
+    assert reply == frame(CMD_CSR_RD, CSR_CAPABILITIES, EXPECTED_CAPABILITIES), (
+        f"CAPABILITIES should be 0x{EXPECTED_CAPABILITIES:04x}, got {reply}"
     )
 
-    dut._log.info("Write and read back core 0 WRAP")
-    # Bits [15:11] are reserved and must not be stored
-    await write_csr(dut, CSR_CORE0_WRAP, 0xF456)
-    wrap = await read_csr(dut, received, CSR_CORE0_WRAP)
-    assert wrap == (0xF456 & WRAP_MASK), f"WRAP readback should be 0x{0xF456 & WRAP_MASK:04x}, got 0x{wrap:04x}"
+    dut._log.info("Write core 0 WRAP and check the echo")
+    # Bits [15:11] are reserved and must not be stored. The reply is an echo, not
+    # proof that the write was accepted: the read-back and CORE_STATUS check that.
+    reply = await transact(dut, received, CMD_CSR_WR, CSR_CORE0_WRAP, 0xF456)
+    assert reply == frame(CMD_CSR_WR, CSR_CORE0_WRAP, 0xF456), f"WRITE echo wrong, got {reply}"
 
-    # The write must not have set the sticky access error; the core is halted
-    status = await read_csr(dut, received, CSR_CORE_STATUS)
+    dut._log.info("Unknown command is NACKed and changes nothing")
+    reply = await transact(dut, received, CMD_UNKNOWN, CSR_CORE0_WRAP, 0xFFFF)
+    assert reply == (RSP_NACK, CSR_CORE0_WRAP, 0x00, CMD_UNKNOWN), f"NACK wrong, got {reply}"
+
+    dut._log.info("Read back core 0 WRAP")
+    reply = await transact(dut, received, CMD_CSR_RD, CSR_CORE0_WRAP)
+    assert reply == frame(CMD_CSR_RD, CSR_CORE0_WRAP, 0xF456 & WRAP_MASK), (
+        f"WRAP readback should be 0x{0xF456 & WRAP_MASK:04x}, got {reply}"
+    )
+
+    dut._log.info("Read CORE_STATUS")
+    # No sticky access error (bit 2) and all cores halted (bit 0)
+    reply = await transact(dut, received, CMD_CSR_RD, CSR_CORE_STATUS)
+    assert reply[:2] == (CMD_CSR_RD, CSR_CORE_STATUS), f"CORE_STATUS reply wrong, got {reply}"
+    status = (reply[2] << 8) | reply[3]
     assert (status & 0x4) == 0, f"CORE_STATUS sticky error set, got 0x{status:04x}"
     assert (status & 0x1) == 1, f"all cores should be halted, CORE_STATUS=0x{status:04x}"
