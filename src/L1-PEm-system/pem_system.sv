@@ -106,6 +106,9 @@ module pem_system #(
     logic [NUM_CORES*8-1:0]     link_rx_data;     // link RX FIFO head bytes (link -> SM)
     logic [NUM_CORES-1:0]       link_rx_valid;
     logic [NUM_CORES-1:0]       link_tx_ready;    // link TX FIFO not full (SM -> link)
+    logic [NUM_CORES*8-1:0]     skid_tx_data;     // skid head byte -> link tx_data
+    logic [NUM_CORES-1:0]       skid_tx_valid;    // skid not empty -> link tx_valid
+    logic [NUM_CORES-1:0]       skid_ready;       // skid not full -> engine i_rx_fifo_ready
     logic [7:0]                 link_st_hdr_err;
     logic [NUM_CORES*8-1:0]     link_st_nack_cnt;
     logic [NUM_CORES*4-1:0]     link_st_rx_level;
@@ -146,7 +149,7 @@ module pem_system #(
         .o_tx_fallback_event  (eng_tx_fallback_event),
         .o_rx_fifo_data       (eng_rx_fifo_data),
         .o_rx_fifo_valid      (eng_rx_fifo_valid),
-        .i_rx_fifo_ready      (link_tx_ready),
+        .i_rx_fifo_ready      (skid_ready),
         .o_rx_drop_event      (eng_rx_drop_event),
 
         .o_soft_reset         (soft_reset),
@@ -161,6 +164,34 @@ module pem_system #(
         .o_phy_out            (o_phy_out),
         .o_phy_outen          (o_phy_outen)
     );
+
+    // -------------------- Core -> link skid buffers --------------------
+
+    // One pem_tx_skid per core between the engine's o_rx_fifo_* (core PUSH) and the link's
+    // tx_* port, to cut the core-to-link timing path (see pem_tx_skid.sv). Notes:
+    //   * The link reset (link_sm_rst) empties the buffer in the same clock as the link FIFO.
+    //   * The global flush on link stop (cfg_link_en low) does not reach the buffer. A byte
+    //     still in it goes into the link FIFO after the flush, as if the core had pushed it
+    //     one or two clocks later.
+    //   * LINK_SM_STATUS tx level counts the link FIFO only; up to 2 more bytes can be here.
+    genvar gs;
+    generate
+        for (gs = 0; gs < NUM_CORES; gs++) begin : g_tx_skid
+            pem_tx_skid #(
+                .WIDTH (8)
+            ) u_skid (
+                .clk       (clk),
+                .rst       (rst),
+                .clr       (link_sm_rst[gs]),
+                .in_data   (eng_rx_fifo_data[8*gs +: 8]),
+                .in_valid  (eng_rx_fifo_valid[gs]),
+                .in_ready  (skid_ready[gs]),
+                .out_data  (skid_tx_data[8*gs +: 8]),
+                .out_valid (skid_tx_valid[gs]),
+                .out_ready (link_tx_ready[gs])
+            );
+        end
+    endgenerate
 
     // -------------------- PEm Link --------------------
 
@@ -182,9 +213,9 @@ module pem_system #(
         .rx_valid       (link_rx_valid),        // -> engine i_tx_fifo_valid
         .rx_ready       (eng_tx_fifo_ready),    // <- engine o_tx_fifo_ready
 
-        .tx_data        (eng_rx_fifo_data),     // <- engine o_rx_fifo_data
-        .tx_valid       (eng_rx_fifo_valid),    // <- engine o_rx_fifo_valid
-        .tx_ready       (link_tx_ready),        // -> engine i_rx_fifo_ready
+        .tx_data        (skid_tx_data),         // <- engine o_rx_fifo_data, via g_tx_skid
+        .tx_valid       (skid_tx_valid),        // <- engine o_rx_fifo_valid, via g_tx_skid
+        .tx_ready       (link_tx_ready),        // -> g_tx_skid
 
         // Configuration, per-SM reset and clear strobes from u_link_csr
         .cfg_link_en    (link_cfg_link_en),

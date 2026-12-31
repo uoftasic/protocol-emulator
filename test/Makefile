@@ -11,6 +11,7 @@ SRC_DIR = $(CURDIR)/../src
 PROJECT_SOURCES = L1-PEm-system/L2-programmer/pem_prog_pkg.sv \
 	project.v \
 	L1-PEm-system/pem_system.sv \
+	L1-PEm-system/pem_tx_skid.sv \
 	L1-PEm-system/L2-programmer/pem_fifo.sv \
 	L1-PEm-system/L2-programmer/pem_pkt_timeout.sv \
 	L1-PEm-system/L2-programmer/pem_prog_engine.sv \

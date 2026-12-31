@@ -26,6 +26,7 @@ tt_um_uoftasic_protocol_emulator        project.v
     │   │   └── pem_core (x NUM_CORES)  .../L4-PEm-core/pem_core.sv
     │   │       └── clock_divider       .../L4-PEm-core/clock_divider.sv
     │   └── gpio_mapping_table          L2-PEm-engine/L3-GPIO-mapping-table/gpio_mapping_table.sv
+    ├── pem_tx_skid (x NUM_CORES)       pem_tx_skid.sv
     ├── pem_link                        L2-PEm-link/pem_link*.sv
     └── pem_link_csr                    L2-PEm-link/pem_link_csr.sv
 ```
@@ -49,6 +50,15 @@ The engine and UART are documented in
   `i_tx_fifo_*`, the Link TX side drives `o_rx_fifo_*`). The Link SPI pins
   come from `pem_link`. Both SCLKs and MOSI stay 0 until LINK_CTRL[0]
   (`cfg_link_en`) is written 1.
+- **Core to link buffer.** Each core's `o_rx_fifo_*` goes through a 2-entry
+  `pem_tx_skid` before the Link `tx_*` port. It cuts the timing path from a
+  core's PUSH logic into the Link TX FIFO (gds #92 failed setup on that path)
+  and the path from the Link FIFO full flag back into the core. The core's
+  `i_rx_fifo_ready` is "buffer not full". One byte per clock still gets through
+  and no byte is dropped. `link_sm_rst[s]` empties the buffer in the same clock
+  as the Link FIFO. The Link's global flush on stop does not reach it: a byte
+  still in the buffer goes into the Link FIFO after the flush. The Link TX level
+  in LINK_SM_STATUS does not count the up to 2 bytes held here.
 - **Link CSRs.** The engine forwards 0x60-0x6F on its Link CSR port to
   `pem_link_csr`, which holds the `cfg_*` registers, returns readback and
   write rejects, and drives `pem_link`'s `cfg_*`, `sm_rst` and `clr_*` inputs.
@@ -204,11 +214,14 @@ make -C test/block-level-tests/L2-programmer
 make -C test/block-level-tests/L2-pem-link N=4
 make -C test/block-level-tests/L2-pem-link-tx
 make -C test/block-level-tests/L2-pem-link-csr N=4
+make -C test/block-level-tests/L2-tx-skid
 make -C test/block-level-tests/L2-PEm-engine NUM_CORES=4
 make -C test/block-level-tests/L3-GPIO-mapping-table
 make -C test/block-level-tests/L3-PEm-core-array sim
 make -C test/block-level-tests/L4-PEm-core sim
 ```
 
-No `pem_system` block test exists yet. Its coverage is the top-level tests
-above.
+`L2-tx-skid` tests `pem_tx_skid` alone: full rate, fill and drain, 20,000
+clocks of random pushes and link stalls (order and no loss), and the clear
+timing. No other `pem_system` block test exists. Its coverage is the top-level
+tests above.
