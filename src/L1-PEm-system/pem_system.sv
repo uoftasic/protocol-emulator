@@ -4,8 +4,9 @@
 //
 // Connectivity
 //   * PHY pins        <-> pem_engine GPIO mapping table (i_phy_in / o_phy_out / o_phy_outen)
-//   * SPI pins        <-> pem_link (stub until the PEm Link IP is delivered)
+//   * SPI pins        <-> pem_link
 //   * pem_link        <-> pem_engine core-array TX/RX FIFOs (direction swap, see below)
+//   * pem_link_csr    <-> pem_engine Link CSR port (0x60-0x6F) and pem_link cfg_* / st_* ports
 //   * UART            -> uart_controller -> pem_programmer (u_prog) -> engine CSR/IMEM ports
 //
 // Resets
@@ -81,15 +82,33 @@ module pem_system #(
 
     logic                       soft_reset;
 
-    // Engine link CSR bank (stubbed until the Link CSR bank arrives)
+    // Engine Link CSR port <-> pem_link_csr
     logic [3:0]                 eng_link_csr_addr;
     logic [15:0]                eng_link_csr_din;
     logic                       eng_link_csr_wren;
+    logic [15:0]                link_csr_dout;
+    logic                       link_csr_error;
+
+    // pem_link_csr -> pem_link configuration
+    logic                       link_cfg_link_en;
+    logic                       link_cfg_mode;
+    logic [1:0]                 link_cfg_sclk_sel;
+    logic [1:0]                 link_cfg_miso_dly;
+    logic [3:0]                 link_cfg_tx_batch;
+    logic [7:0]                 link_cfg_tx_age;
+    logic [NUM_CORES*8-1:0]     link_cfg_ack_every;
+    logic [NUM_CORES*8-1:0]     link_cfg_ack_timeout;
+    logic [NUM_CORES-1:0]       link_sm_rst;
+    logic                       link_clr_hdr_err;
+    logic [NUM_CORES-1:0]       link_clr_nack;
 
     // PEm Link
     logic [NUM_CORES*8-1:0]     link_rx_data;     // link RX FIFO head bytes (link -> SM)
     logic [NUM_CORES-1:0]       link_rx_valid;
     logic [NUM_CORES-1:0]       link_tx_ready;    // link TX FIFO not full (SM -> link)
+    logic [NUM_CORES*8-1:0]     skid_tx_data;     // skid head byte -> link tx_data
+    logic [NUM_CORES-1:0]       skid_tx_valid;    // skid not empty -> link tx_valid
+    logic [NUM_CORES-1:0]       skid_ready;       // skid not full -> engine i_rx_fifo_ready
     logic [7:0]                 link_st_hdr_err;
     logic [NUM_CORES*8-1:0]     link_st_nack_cnt;
     logic [NUM_CORES*4-1:0]     link_st_rx_level;
@@ -103,7 +122,7 @@ module pem_system #(
     // -------------------- PEm engine --------------------
 
     // Programmer CSR and IMEM ports are driven by pem_programmer (u_prog).
-    // Link CSR bank is stubbed: i_link_csr_dout and i_link_csr_error are tied off.
+    // The Link CSR port (0x60-0x6F) is served by u_link_csr.
     pem_engine #(
         .NUM_CORES (NUM_CORES),
         .NUM_PHY   (NUM_PHY),
@@ -130,7 +149,7 @@ module pem_system #(
         .o_tx_fallback_event  (eng_tx_fallback_event),
         .o_rx_fifo_data       (eng_rx_fifo_data),
         .o_rx_fifo_valid      (eng_rx_fifo_valid),
-        .i_rx_fifo_ready      (link_tx_ready),
+        .i_rx_fifo_ready      (skid_ready),
         .o_rx_drop_event      (eng_rx_drop_event),
 
         .o_soft_reset         (soft_reset),
@@ -138,13 +157,41 @@ module pem_system #(
         .o_link_csr_addr      (eng_link_csr_addr),
         .o_link_csr_din       (eng_link_csr_din),
         .o_link_csr_wren      (eng_link_csr_wren),
-        .i_link_csr_dout      (16'd0),
-        .i_link_csr_error     (1'b0),
+        .i_link_csr_dout      (link_csr_dout),
+        .i_link_csr_error     (link_csr_error),
 
         .i_phy_in             (i_phy_in),
         .o_phy_out            (o_phy_out),
         .o_phy_outen          (o_phy_outen)
     );
+
+    // -------------------- Core -> link skid buffers --------------------
+
+    // One pem_tx_skid per core between the engine's o_rx_fifo_* (core PUSH) and the link's
+    // tx_* port, to cut the core-to-link timing path (see pem_tx_skid.sv). Notes:
+    //   * The link reset (link_sm_rst) empties the buffer in the same clock as the link FIFO.
+    //   * The global flush on link stop (cfg_link_en low) does not reach the buffer. A byte
+    //     still in it goes into the link FIFO after the flush, as if the core had pushed it
+    //     one or two clocks later.
+    //   * LINK_SM_STATUS tx level counts the link FIFO only; up to 2 more bytes can be here.
+    genvar gs;
+    generate
+        for (gs = 0; gs < NUM_CORES; gs++) begin : g_tx_skid
+            pem_tx_skid #(
+                .WIDTH (8)
+            ) u_skid (
+                .clk       (clk),
+                .rst       (rst),
+                .clr       (link_sm_rst[gs]),
+                .in_data   (eng_rx_fifo_data[8*gs +: 8]),
+                .in_valid  (eng_rx_fifo_valid[gs]),
+                .in_ready  (skid_ready[gs]),
+                .out_data  (skid_tx_data[8*gs +: 8]),
+                .out_valid (skid_tx_valid[gs]),
+                .out_ready (link_tx_ready[gs])
+            );
+        end
+    endgenerate
 
     // -------------------- PEm Link --------------------
 
@@ -166,31 +213,68 @@ module pem_system #(
         .rx_valid       (link_rx_valid),        // -> engine i_tx_fifo_valid
         .rx_ready       (eng_tx_fifo_ready),    // <- engine o_tx_fifo_ready
 
-        .tx_data        (eng_rx_fifo_data),     // <- engine o_rx_fifo_data
-        .tx_valid       (eng_rx_fifo_valid),    // <- engine o_rx_fifo_valid
-        .tx_ready       (link_tx_ready),        // -> engine i_rx_fifo_ready
+        .tx_data        (skid_tx_data),         // <- engine o_rx_fifo_data, via g_tx_skid
+        .tx_valid       (skid_tx_valid),        // <- engine o_rx_fifo_valid, via g_tx_skid
+        .tx_ready       (link_tx_ready),        // -> g_tx_skid
 
-        // Config tied off: link stays disabled until the CSR bank is wired
-        .cfg_link_en    (1'b0),
-        .cfg_mode       (1'b0),
-        .cfg_sclk_sel   (2'd0),
-        .cfg_miso_dly   (2'd0),
-        .cfg_tx_batch   (4'd0),
-        .cfg_tx_age     (8'd0),
-        .cfg_ack_every  ('0),
-        .cfg_ack_timeout('0),
+        // Configuration, per-SM reset and clear strobes from u_link_csr
+        .cfg_link_en    (link_cfg_link_en),
+        .cfg_mode       (link_cfg_mode),
+        .cfg_sclk_sel   (link_cfg_sclk_sel),
+        .cfg_miso_dly   (link_cfg_miso_dly),
+        .cfg_tx_batch   (link_cfg_tx_batch),
+        .cfg_tx_age     (link_cfg_tx_age),
+        .cfg_ack_every  (link_cfg_ack_every),
+        .cfg_ack_timeout(link_cfg_ack_timeout),
 
-        // Per-SM link reset follows the engine soft reset. No 1024-cycle stretch yet,
-        // and the LINK_DIAG sticky bits (o_tx_fallback_event / o_rx_drop_event) come
-        // with the Link CSR bank.
-        .sm_rst         ({NUM_CORES{soft_reset}}),
-        .clr_hdr_err    (1'b0),
-        .clr_nack       ('0),
+        // LINK_SM_RST OR the 1024-clk stretch of the engine soft reset (see u_link_csr)
+        .sm_rst         (link_sm_rst),
+        .clr_hdr_err    (link_clr_hdr_err),
+        .clr_nack       (link_clr_nack),
 
         .st_hdr_err     (link_st_hdr_err),
         .st_nack_cnt    (link_st_nack_cnt),
         .st_rx_level    (link_st_rx_level),
         .st_tx_level    (link_st_tx_level)
+    );
+
+    // -------------------- PEm Link CSR bank --------------------
+
+    // Link registers at 0x60-0x6F (layout in L2_PEM_ENGINE.md). Also holds the LINK_DIAG
+    // sticky bits fed by the engine's NOBLOCK fallback/drop pulses.
+    pem_link_csr #(
+        .N               (NUM_CORES),
+        .SOFT_RST_CYCLES (1024)
+    ) u_link_csr (
+        .clk                (clk),
+        .rst_n              (!rst),
+
+        .csr_addr           (eng_link_csr_addr),
+        .csr_din            (eng_link_csr_din),
+        .csr_wren           (eng_link_csr_wren),
+        .csr_dout           (link_csr_dout),
+        .csr_error          (link_csr_error),
+
+        .soft_reset         (soft_reset),
+        .tx_fallback_event  (eng_tx_fallback_event),
+        .rx_drop_event      (eng_rx_drop_event),
+
+        .cfg_link_en        (link_cfg_link_en),
+        .cfg_mode           (link_cfg_mode),
+        .cfg_sclk_sel       (link_cfg_sclk_sel),
+        .cfg_miso_dly       (link_cfg_miso_dly),
+        .cfg_tx_batch       (link_cfg_tx_batch),
+        .cfg_tx_age         (link_cfg_tx_age),
+        .cfg_ack_every      (link_cfg_ack_every),
+        .cfg_ack_timeout    (link_cfg_ack_timeout),
+        .sm_rst             (link_sm_rst),
+        .clr_hdr_err        (link_clr_hdr_err),
+        .clr_nack           (link_clr_nack),
+
+        .st_hdr_err         (link_st_hdr_err),
+        .st_nack_cnt        (link_st_nack_cnt),
+        .st_rx_level        (link_st_rx_level),
+        .st_tx_level        (link_st_tx_level)
     );
 
     // -------------------- UART --------------------
@@ -251,9 +335,6 @@ module pem_system #(
     // -------------------- Unused outputs --------------------
 
     wire _unused = &{eng_all_cores_halted,
-                     eng_tx_fallback_event, eng_rx_drop_event,
-                     eng_link_csr_addr, eng_link_csr_din, eng_link_csr_wren,
-                     link_st_hdr_err, link_st_nack_cnt, link_st_rx_level, link_st_tx_level,
                      prog_csr_re, prog_pkt_timeout, prog_bad_cmd,
                      1'b0};
 

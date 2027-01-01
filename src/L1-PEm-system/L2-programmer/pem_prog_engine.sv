@@ -5,7 +5,8 @@
 //               so after 4 bytes: [31:24]=CMD [23:16]=ADDR [15:0]=DATA).
 //               A timeout with a partial packet throws the bytes away.
 //   S_EXEC    : drive the write-enable / read strobe for one cycle.
-//   S_CAPTURE : address still held; sample read data and build the response.
+//   S_CAPTURE : address still held; build the response from the read data that
+//               was registered at the end of S_EXEC (rd_q).
 //   S_RESP    : push the 4 response bytes into the TX FIFO (stalls if full).
 // =============================================================================
 
@@ -61,6 +62,7 @@ module pem_prog_engine #(
     logic [31:0]    pkt_q;      // assembled packet
     logic [31:0]    rsp_q;      // response shift register (MSB byte goes first)
     logic [31:0]    rsp_next;
+    logic [15:0]    rd_q;       // csr_dout registered every clock, see below
 
     // Packet fields: fed straight to the buses, no further processing
     logic [7:0]     f_cmd;
@@ -100,13 +102,23 @@ module pem_prog_engine #(
 
     assign bad_cmd = (state == S_EXEC) && !cmd_known;
 
-    // Response built in S_CAPTURE (address is still held, read data is valid)
+    // CSR read data, registered. csr_dout is combinational on csr_addr through the
+    // whole engine readback mux, and the address is on the bus from S_EXEC on. rd_q
+    // at the end of S_EXEC holds the S_EXEC read, and S_CAPTURE builds the response
+    // from it, so the readback mux ends at this flop instead of running on through
+    // rsp_next into rsp_q (gds #96: setup -0.209 ns at the slow corner on that path).
+    // Same response, same latency. No reset: rd_q is only used in S_CAPTURE.
+    always_ff @(posedge clk) begin
+        rd_q <= csr_dout;
+    end
+
+    // Response built in S_CAPTURE (address is still held, read data is in rd_q)
     always_comb begin
         rsp_next = {pem_prog_pkg::RSP_NACK, f_addr, 8'h00, f_cmd};
         if (cmd_known) begin
             case (f_cmd)
                 pem_prog_pkg::CMD_PING:    rsp_next = {f_cmd, f_addr, pem_prog_pkg::PING_MAGIC};
-                pem_prog_pkg::CMD_CSR_RD:  rsp_next = {f_cmd, f_addr, csr_dout};
+                pem_prog_pkg::CMD_CSR_RD:  rsp_next = {f_cmd, f_addr, rd_q};
                 pem_prog_pkg::CMD_CSR_WR:  rsp_next = {f_cmd, f_addr, f_data};
                 pem_prog_pkg::CMD_IMEM_RD: rsp_next = {f_cmd, f_addr, imem_dout};
                 pem_prog_pkg::CMD_IMEM_WR: rsp_next = {f_cmd, f_addr, f_data};

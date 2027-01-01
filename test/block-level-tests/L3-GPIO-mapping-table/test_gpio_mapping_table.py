@@ -872,7 +872,10 @@ async def test_array_wait_and_in_use_second_stage_input(dut):
         assert await b.core_read(0, 2) == 0
         await b.tick()
         assert int(dut.o_virt_in.value) == 1
+        assert not int(dut.o_array_virt_in.value)  # engine register: cores see it one clock later
         assert await b.core_read(0, 2) == 0
+        await b.tick()
+        assert int(dut.o_array_virt_in.value) == 1
         for _ in range(30):
             if await b.core_read(0, 2) >= 2:
                 break
