@@ -1,6 +1,6 @@
 // -----------------------------------------------------------------------------
 // pem_system.sv
-// L1 top of the PEm system: reset synchronizer, PEm engine, PEm Link and UART.
+// L1 top of the PEm system: reset and UART RX synchronizers, PEm engine, PEm Link and UART.
 //
 // Connectivity
 //   * PHY pins        <-> pem_engine GPIO mapping table (i_phy_in / o_phy_out / o_phy_outen)
@@ -27,7 +27,7 @@ module pem_system #(
     input  logic                        i_rst_n,        // Raw reset, active low (asynchronous to clk)
 
     // ---------------- UART ----------------
-    input  logic                        i_uart_rx,
+    input  logic                        i_uart_rx,      // Raw pin (asynchronous to clk)
     output logic                        o_uart_tx,
 
     // ---------------- PEm Link SPI pins ----------------
@@ -51,6 +51,22 @@ module pem_system #(
     always_ff @(posedge clk) begin
         rst_meta <= !i_rst_n;
         rst      <= rst_meta;
+    end
+
+    // -------------------- UART RX synchronizer --------------------
+    // Two-flop synchronizer, idle high. uart_controller uses its RX input in the state
+    // machine directly, so it must not see the raw pin. Adds two clocks to a 434-clock bit.
+    logic uart_rx_meta;
+    logic uart_rx_sync;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            uart_rx_meta <= 1'b1;
+            uart_rx_sync <= 1'b1;
+        end else begin
+            uart_rx_meta <= i_uart_rx;
+            uart_rx_sync <= uart_rx_meta;
+        end
     end
 
     // -------------------- Internal signals --------------------
@@ -286,7 +302,7 @@ module pem_system #(
         .rst        (rst),
         .ares       (1'b0),
 
-        .i_uart_rx  (i_uart_rx),
+        .i_uart_rx  (uart_rx_sync),
         .o_uart_tx  (o_uart_tx),
 
         .i_tx_data  (prog_tx_data),

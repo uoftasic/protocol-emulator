@@ -35,7 +35,7 @@ Invalid combinations stop elaboration with `Invalid UART parameters`.
 | `clk`        | in  | 1            | Clock. |
 | `rst`        | in  | 1            | Active-high synchronous reset. |
 | `ares`       | in  | 1            | Active-high asynchronous reset. |
-| `i_uart_rx`  | in  | 1            | Serial RX line. |
+| `i_uart_rx`  | in  | 1            | Serial RX line. Must be synchronous to `clk`: `pem_system` synchronizes the pin. |
 | `o_uart_tx`  | out | 1            | Serial TX line (idles high, high during reset). |
 | `i_tx_data`  | in  | `DATA_WIDTH` | Byte to transmit, sampled when a request is accepted. |
 | `i_tx_en`    | in  | 1            | Transmit request; accepted on any clock where `o_tx_busy` is low. |
