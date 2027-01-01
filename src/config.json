@@ -18,10 +18,6 @@
   "//": "Synthesis also reads the sg13cmos5l_io liberty, and ABC can map buffers to IO pad cells, which placement never places.",
   "EXTRA_EXCLUDED_CELLS": ["sg13cmos5l_IOPad*"],
 
-  "//": "Repair slew, cap and setup again after global routing: congestion on Metal3 makes long detours that placement estimates miss.",
-  "RUN_POST_GRT_DESIGN_REPAIR": 1,
-  "RUN_POST_GRT_RESIZER_TIMING": 1,
-
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 20ns == 50MHz.",
   "CLOCK_PERIOD": 20,
