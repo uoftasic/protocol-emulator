@@ -1,6 +1,7 @@
 # PEm assembler
 
-Converts PEm assembly into the instruction words and CSR values for the chip. The syntax is in the HPG.
+Converts PEm assembly into the instruction words and CSR values for the chip. The syntax is in the
+[programming guide](../../docs/hardware_programming_guide.md#4-assembly-language) (HPG).
 
 Run it from the top of the repo:
 
