@@ -102,12 +102,28 @@ static void stretch_background(void)
     stretches++;
 }
 
+/* pem_programmer answers every 4 bytes, so it must not hear the UART test data on the shared
+ * wire: the free core drives PHY 17 high, which holds the programmer's RX high in de1soc_top
+ * (as in stage 11). */
+static uint8_t stage6_pins_core, stage6_keep;   /* keep: pin 6 for PHY 16 in the stretch test */
+
+static void stage6_gate(bool on)
+{
+    uint8_t level = (uint8_t)((on ? 0x80 : 0x00) | stage6_keep);
+    pem_link_write(&link, stage6_pins_core, &level, 1);
+    for (uint32_t start = millis(); millis() - start < 2;)
+        link_poll();
+}
+
 static bool stage6_start(uint8_t core, const pem_program_t *third, bool stretch)
 {
     chip_reset();
+    stage6_pins_core = core == SM_SPI ? SM_I2C : SM_SPI;
     uint8_t at = pem_program_load(&pem_prog_uart_tx, SM_UART_TX, 0, write_imem, write_csr);
     at = pem_program_load(&pem_prog_uart_rx, SM_UART_RX, at, write_imem, write_csr);
     at = pem_program_load(third, core, at, write_imem, write_csr);
+    if (at)
+        at = pem_program_load(&pem_prog_pins_out, stage6_pins_core, at, write_imem, write_csr);
     print("== Stage 6: %s, %s and %s at once, %u of 32 IMEM words\n", pem_prog_uart_tx.name,
           pem_prog_uart_rx.name, third->name, at);
     int32_t status = read_csr(PEM_CSR_CORE_STATUS), gmt = read_csr(PEM_CSR_GMT_STATUS);
@@ -115,8 +131,12 @@ static bool stage6_start(uint8_t core, const pem_program_t *third, bool stretch)
                "programs loaded, pins mapped", (uint32_t)gmt, 0))
         return false;
 
-    if (stretch)
-        mcu_on_i2c_bus(2);
+    stage6_keep = 0;
+    if (stretch) {
+        mcu_on_i2c_bus(2);      /* core 2 is also the gate core here: keep pin 6 high with it */
+        stage6_keep = 0x40;
+        write_csr((uint8_t)(PEM_CSR_CORE_SM_CTRL(2) + PEM_CORE_PIN_DIR), 0xC0);
+    }
     memset(chan, 0, sizeof chan);
     memset(&uart, 0, sizeof uart);
     link_start(1, 3);
@@ -124,6 +144,8 @@ static bool stage6_start(uint8_t core, const pem_program_t *third, bool stretch)
     write_csr((uint8_t)PEM_CSR_CORE_SM_CTRL(core), PEM_CONT_RUN);
     write_csr((uint8_t)PEM_CSR_CORE_SM_CTRL(SM_UART_TX), PEM_CONT_RUN);
     write_csr((uint8_t)PEM_CSR_CORE_SM_CTRL(SM_UART_RX), PEM_CONT_RUN);
+    write_csr((uint8_t)PEM_CSR_CORE_SM_CTRL(stage6_pins_core), PEM_CONT_RUN);
+    stage6_gate(true);
     /* The UART RX program can catch the end of the programmer's traffic: drop that */
     for (uint32_t start = millis(); millis() - start < 3;)
         link_poll();
@@ -141,6 +163,7 @@ static void stage6_finish(void)
     for (uint32_t start = millis(); millis() - start < 10;)
         link_poll();
     background = NULL;
+    stage6_gate(false);
     spim_release();
     print("  %s UART link to wire: %lu bytes, %lu errors; wire to link: %lu bytes, %lu errors\n",
           uart.down_got == uart.down_queued && uart.up_got == uart.up_sent && !uart.down_err &&

@@ -131,6 +131,41 @@ static bool slave_run(int prog, uint32_t mhz, uint8_t br, uint32_t ms)
     return ok;
 }
 
+/* Where the SPI slave stops working now, below the 4.00 MHz of stage 8b: every mode, 1 s */
+static void stage8_low(void)
+{
+    static const uint8_t mhz[] = {96, 104, 108, 112, 116, 120, 124, 128};
+    if (!slave_wires()) {   /* also sets up the CS_N pin of the MCU */
+        spim_release();
+        return;
+    }
+    print("== Stage 8d: SPI slave, lower rates, every mode, 1 s per line\n");
+    for (unsigned i = 0; i < sizeof mhz; i++)
+        for (int prog = 0; prog <= SLAVE_CS; prog++)
+            slave_run(prog, mhz[i], 3, 1000);
+    spim_release();
+    board_sysclk(180);
+}
+
+/* The CS_N program at several MCU clocks and dividers: is a failure tied to the SCLK rate or
+ * to the MCU clock? */
+static void stage8_cs(void)
+{
+    static const struct { uint8_t mhz, br; } r[] = {{180, 4}, {160, 4}, {140, 4}, {128, 4}, {120, 4},
+                                                  {96, 4}, {96, 5}, {180, 5}, {134, 3}, {128, 3}, {124, 3}};
+    if (!slave_wires()) {   /* also sets up the CS_N pin of the MCU */
+        spim_release();
+        return;
+    }
+    print("== Stage 8e: SPI slave with CS_N, MCU clock x divider, 1 s per line\n");
+    for (unsigned i = 0; i < sizeof r / sizeof r[0]; i++) {
+        print("       MCU %u MHz, divider %u:\n", r[i].mhz, 4u << r[i].br);
+        slave_run(SLAVE_CS, r[i].mhz, r[i].br, 1000);
+    }
+    spim_release();
+    board_sysclk(180);
+}
+
 static void stage8(uint32_t ms)
 {
     print("== Stage 8a: SPI slave, wires\n");

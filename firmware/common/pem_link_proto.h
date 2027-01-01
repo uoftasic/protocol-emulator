@@ -17,11 +17,15 @@
 extern "C" {
 #endif
 
-/* ---- UART programmer (temp_uart_programmer.sv) ---- */
-#define PEM_CMD_CSR_WRITE   0x01u
-#define PEM_CMD_CSR_READ    0x02u
-#define PEM_CMD_IMEM_WRITE  0x03u
-#define PEM_CMD_UNKNOWN     0x7Fu   /* not a command; the chip must ignore it */
+/* ---- UART programmer (L2-programmer/L2_PROGRAMMER.md) ----
+ * Every packet is CMD, ADDR, DATA_HI, DATA_LO and gets a 4-byte reply. */
+#define PEM_CMD_PING        0xA5u   /* reply A5 addr 50 45 */
+#define PEM_CMD_CSR_READ    0xC0u   /* reply C0 addr hi lo */
+#define PEM_CMD_CSR_WRITE   0xC1u   /* reply is an echo */
+#define PEM_CMD_IMEM_WRITE  0x11u   /* reply is an echo */
+#define PEM_CMD_IMEM_READ   0x10u   /* NACKed: the engine has no IMEM read port */
+#define PEM_CMD_NACK        0xEEu   /* reply EE addr 00 cmd */
+#define PEM_CMD_UNKNOWN     0x7Fu   /* not a command: NACKed */
 
 /* ---- CSR addresses and values ---- */
 #define PEM_CSR_CAPABILITIES    0x00u

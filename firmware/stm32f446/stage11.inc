@@ -30,6 +30,8 @@ static void baud_run(uint32_t baud, uint32_t brr, uint32_t ms)
 
     uint32_t down_queued = 0, down_got = 0, down_err = 0, up_sent = 0, up_got = 0, up_err = 0, rd = 0;
     uint32_t start = millis(), last = start, next = 0;
+    uint32_t bad_at = UINT32_MAX, bad_ms = 0;
+    uint8_t bad_got = 0, bad_want = 0;
     bool filled = false;
     while (millis() - start < ms || ((down_got < down_queued || up_got < up_sent) && millis() - last < 100)) {
         if (millis() - start < ms) {
@@ -50,8 +52,17 @@ static void baud_run(uint32_t baud, uint32_t brr, uint32_t ms)
             }
         }
         link_poll();
-        for (uint32_t wr = chip_uart_index(); rd != wr; rd = (rd + 1) % UART_RING_SIZE, last = millis())
-            down_err += uart_ring[rd] != pattern(8, down_got++);
+        for (uint32_t wr = chip_uart_index(); rd != wr; rd = (rd + 1) % UART_RING_SIZE, last = millis()) {
+            uint8_t want = pattern(8, down_got);
+            if (uart_ring[rd] != want && bad_at == UINT32_MAX) {
+                bad_at = down_got;
+                bad_got = uart_ring[rd];
+                bad_want = want;
+                bad_ms = millis() - start;
+            }
+            down_err += uart_ring[rd] != want;
+            down_got++;
+        }
         for (; chan[SM_UART_RX].rd != chan[SM_UART_RX].wr; last = millis())
             up_err += chan[SM_UART_RX].buf[chan[SM_UART_RX].rd++ % CHAN_SIZE] != pattern(9, up_got++);
     }
@@ -76,6 +87,10 @@ static void baud_run(uint32_t baud, uint32_t brr, uint32_t ms)
           (long)((off < 0 ? -off : off) % 100), (unsigned long)down_got,
           (unsigned long)(down_err + down_queued - down_got), (unsigned long)up_got,
           (unsigned long)(up_err + up_sent - up_got));
+    if (bad_at != UINT32_MAX)
+        print("       first wrong byte to the wire: #%lu at %lu ms, got %02X want %02X (prev %02X next %02X)\n",
+              (unsigned long)bad_at, (unsigned long)bad_ms, bad_got, bad_want,
+              bad_at ? pattern(8, bad_at - 1) : 0, pattern(8, bad_at + 1));
     if (!ok)
         print("       queued %lu, sent %lu, link %lu, hdr %ld, core %lX, gmt %lX\n", (unsigned long)down_queued,
               (unsigned long)up_sent, (unsigned long)trouble, (long)hdr, (unsigned long)core, (unsigned long)gmt);

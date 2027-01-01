@@ -15,6 +15,8 @@
  *   n  the Ethernet port of the FPGA board: answers ARP, ping and UDP echo until a key (net_test.ps1)
  *   l  60 s soak at /4 with the best miso_dly of the last sweep (3 if there was none)
  *   b  what limits the echo rate: CPU speed and link settings
+ *   k  pem_tx_skid: hold, SM reset, link stop, then full-speed pushes, 10 s per line
+ *   g  IMEM written through pem_programmer and executed
  *   a  2 to 9, i and u
  *   r  reset the chip
  * Every check prints PASS or FAIL, and each command ends with a "DONE" line.
@@ -30,7 +32,7 @@
 
 #define RING_GUARD      8u
 #define WATCHDOG_MS     5u
-#define UART_TIMEOUT_MS 20u     /* a two-byte reply takes 0.18 ms */
+#define UART_TIMEOUT_MS 20u     /* a packet and its reply take 0.7 ms */
 
 static pem_link_t link;
 static bool link_running;
@@ -79,7 +81,11 @@ static bool check(bool ok, const char *name, uint32_t got, uint32_t want)
     return ok;
 }
 
-/* ---- UART programmer. The link keeps being served while waiting. ---- */
+/* ---- UART programmer (pem_programmer). The link keeps being served while waiting. ----
+ * Every packet is 4 bytes and gets a 4-byte reply. A missing or wrong reply is counted in
+ * prog_errors and fails the command that is running. */
+
+static uint32_t prog_packets, prog_errors;
 
 static void chip_send(const uint8_t *data, int len)
 {
@@ -90,44 +96,66 @@ static void chip_send(const uint8_t *data, int len)
     }
 }
 
-static void write_csr(uint8_t addr, uint16_t value)
+/* Receive n bytes, or fewer on a timeout. Returns the count. */
+static int chip_recv(uint8_t *data, int n, uint32_t timeout_ms)
 {
-    const uint8_t cmd[] = {PEM_CMD_CSR_WRITE, addr, (uint8_t)(value >> 8), (uint8_t)value};
-    chip_send(cmd, sizeof cmd);
-    /* The write takes effect when the last byte has been received: wait it out */
-    uint32_t start = cycles();
-    while (cycles() - start < 2u * 10u * (SYSCLK_HZ / CHIP_BAUD))
-        link_poll();
-}
-
-static void write_imem(uint8_t addr, uint16_t value)
-{
-    const uint8_t cmd[] = {PEM_CMD_IMEM_WRITE, addr, (uint8_t)(value >> 8), (uint8_t)value};
-    chip_send(cmd, sizeof cmd);
-}
-
-/* Returns the value, or -1 on a timeout. */
-static int32_t read_csr(uint8_t addr)
-{
-    const uint8_t cmd[] = {PEM_CMD_CSR_READ, addr};
-    int32_t value = 0;
-    while (chip_uart_getc() >= 0) {
-    }
-    chip_send(cmd, sizeof cmd);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < n; i++) {
         uint32_t start = millis();
         int b;
         while ((b = chip_uart_getc()) < 0) {
             link_poll();
-            if (millis() - start > UART_TIMEOUT_MS)
-                return -1;
+            if (millis() - start > timeout_ms)
+                return i;
         }
-        value = (value << 8) | b;
+        data[i] = (uint8_t)b;
     }
-    return value;
+    return n;
 }
 
-/* The programmer has no timeout, so a pin reset is the way back to a known state. */
+/* One packet and its reply. Returns false on a timeout. */
+static bool prog_xfer(uint8_t cmd, uint8_t addr, uint16_t data, uint8_t reply[4])
+{
+    const uint8_t pkt[] = {cmd, addr, (uint8_t)(data >> 8), (uint8_t)data};
+    chip_send(pkt, sizeof pkt);
+    prog_packets++;
+    return chip_recv(reply, 4, UART_TIMEOUT_MS) == 4;
+}
+
+static void prog_error(const char *what, uint8_t cmd, uint8_t addr, const uint8_t r[4], int got)
+{
+    prog_errors++;
+    checks_failed++;
+    print("  FAIL programmer %s %02X %02X: reply (%d B) %02X %02X %02X %02X\n", what, cmd, addr, got,
+          r[0], r[1], r[2], r[3]);
+}
+
+static void prog_write(uint8_t cmd, uint8_t addr, uint16_t value)
+{
+    uint8_t r[4] = {0};
+    bool ok = prog_xfer(cmd, addr, value, r);
+    if (!ok || r[0] != cmd || r[1] != addr || r[2] != (uint8_t)(value >> 8) || r[3] != (uint8_t)value)
+        prog_error("write echo", cmd, addr, r, ok ? 4 : -1);
+}
+
+static void write_csr(uint8_t addr, uint16_t value) { prog_write(PEM_CMD_CSR_WRITE, addr, value); }
+static void write_imem(uint8_t addr, uint16_t value) { prog_write(PEM_CMD_IMEM_WRITE, addr, value); }
+
+/* Returns the value, or -1 on a timeout or a wrong reply. */
+static int32_t read_csr(uint8_t addr)
+{
+    uint8_t r[4] = {0};
+    while (chip_uart_getc() >= 0) {
+    }
+    bool ok = prog_xfer(PEM_CMD_CSR_READ, addr, 0, r);
+    if (!ok || r[0] != PEM_CMD_CSR_READ || r[1] != addr) {
+        prog_error("read", PEM_CMD_CSR_READ, addr, r, ok ? 4 : -1);
+        return -1;
+    }
+    return (int32_t)(r[2] << 8 | r[3]);
+}
+
+/* A pin reset is the quickest way back to a known state (the programmer drops a partial
+ * packet only after 20 ms). */
 static void chip_reset(void)
 {
     link_running = false;
@@ -203,20 +231,93 @@ static void load_echo(void)
 
 /* ---- Stage 2 ---- */
 
+static bool reply_is(const uint8_t r[4], uint8_t a, uint8_t b, uint8_t c, uint8_t d)
+{
+    return r[0] == a && r[1] == b && r[2] == c && r[3] == d;
+}
+
+static void print_reply(const char *name, bool ok, const uint8_t r[4], int got)
+{
+    print("  %s %-34s reply (%d B) %02X %02X %02X %02X\n", ok ? "PASS" : "FAIL", name, got, r[0], r[1],
+          r[2], r[3]);
+    if (!ok)
+        checks_failed++;
+}
+
+/* Write a, read back, write b, read back. mask: the bits the register keeps. */
+static void rw_check(const char *name, uint8_t addr, uint16_t mask, uint16_t a, uint16_t b, uint32_t *bad)
+{
+    uint16_t v[2] = {a, b};
+    for (int i = 0; i < 2; i++) {
+        write_csr(addr, v[i]);
+        int32_t got = read_csr(addr);
+        if (got != (int32_t)(v[i] & mask)) {
+            (*bad)++;
+            print("  FAIL %s (0x%02X) wrote 0x%04X read 0x%04lX want 0x%04X\n", name, addr, v[i],
+                  (unsigned long)got, v[i] & mask);
+        }
+    }
+}
+
 static void stage2(void)
 {
-    print("== Stage 2: UART programmer and CSRs\n");
+    print("== Stage 2: UART programmer (pem_programmer) and CSRs\n");
     chip_reset();
-    const uint8_t unknown = PEM_CMD_UNKNOWN;
-    chip_send(&unknown, 1);
+    uint32_t errors0 = prog_errors;
+    uint8_t r[4] = {0};
 
     int32_t v = read_csr(PEM_CSR_CAPABILITIES);
     if (v < 0) {
         print("  FAIL no reply from the chip on the UART\n");
-        checks_failed++;
         return;
     }
     check(v == PEM_CAPABILITIES, "CAPABILITIES (0x00)", (uint32_t)v, PEM_CAPABILITIES);
+
+    /* Protocol: PING, NACKs, partial packet timeout, packets back to back */
+    bool ok = prog_xfer(PEM_CMD_PING, 0x3C, 0x1234, r);
+    print_reply("PING A5 3C -> A5 3C 50 45", ok && reply_is(r, 0xA5, 0x3C, 0x50, 0x45), r, ok ? 4 : -1);
+    memset(r, 0, 4);
+    ok = prog_xfer(PEM_CMD_UNKNOWN, 0x12, 0xABCD, r);
+    print_reply("unknown 7F 12 -> EE 12 00 7F", ok && reply_is(r, 0xEE, 0x12, 0x00, 0x7F), r, ok ? 4 : -1);
+    memset(r, 0, 4);
+    ok = prog_xfer(PEM_CMD_IMEM_READ, 0x05, 0, r);
+    print_reply("IMEM_RD 10 05 -> EE 05 00 10 (no port)", ok && reply_is(r, 0xEE, 0x05, 0x00, 0x10), r,
+                ok ? 4 : -1);
+
+    /* Two bytes, then silence: dropped after 20 ms; the next packet is parsed from its first byte */
+    const uint8_t half[] = {PEM_CMD_CSR_WRITE, PEM_CSR_CORE0_WRAP};
+    chip_send(half, sizeof half);
+    int got = chip_recv(r, 4, 40);
+    check(got == 0, "no reply to a 2-byte partial packet", (uint32_t)got, 0);
+    memset(r, 0, 4);
+    ok = prog_xfer(PEM_CMD_PING, 0x77, 0, r);
+    print_reply("PING after the partial packet timed out", ok && reply_is(r, 0xA5, 0x77, 0x50, 0x45), r,
+                ok ? 4 : -1);
+    v = read_csr(PEM_CSR_CORE0_WRAP);
+    check(v == 0, "the dropped write did not happen", (uint32_t)v, 0);
+
+    /* 64 PINGs back to back, without waiting for replies: all 256 reply bytes in order */
+    {
+        enum { N = 64 };
+        uint32_t sent = 0, rcvd = 0, wrong = 0;
+        uint32_t start = millis();
+        while ((sent < 4 * N || rcvd < 4 * N) && millis() - start < 200) {
+            if (sent < 4 * N && chip_uart_tx_ready()) {
+                uint32_t k = sent / 4, j = sent % 4;
+                chip_uart_putc(j == 0 ? PEM_CMD_PING : j == 1 ? (uint8_t)k : 0);
+                sent++;
+            }
+            int b = chip_uart_getc();
+            if (b >= 0) {
+                uint32_t k = rcvd / 4, j = rcvd % 4;
+                uint8_t want = j == 0 ? 0xA5 : j == 1 ? (uint8_t)k : j == 2 ? 0x50 : 0x45;
+                wrong += (uint8_t)b != want;
+                rcvd++;
+            }
+        }
+        check(rcvd == 4 * N && wrong == 0, "64 PINGs back to back: bytes, wrong", rcvd * 1000u + wrong,
+              4 * N * 1000u);
+    }
 
     write_csr(PEM_CSR_CORE0_WRAP, 0xF456);
     v = read_csr(PEM_CSR_CORE0_WRAP);
@@ -235,6 +336,35 @@ static void stage2(void)
     v = read_csr(PEM_CSR_LINK_SM_STATUS(0));
     check(v == 0, "LINK_SM_STATUS0 (0x68)", (uint32_t)v, 0);
 
+    /* Write and read back the plain registers of every core bank and of the link */
+    {
+        uint32_t bad = 0, regs = 0;
+        static const struct {
+            const char *name;
+            uint8_t off;
+            uint16_t mask, a, b;
+        } core_regs[] = {
+            {"WRAP", 0x3, 0x07FF, 0x0555, 0x02AA},     {"SHIFT_CTRL", 0x4, 0x000F, 0x0005, 0x000A},
+            {"SHIFT_THRESH", 0x5, 0x003F, 0x0015, 0x002A}, {"CLKDIV", 0x6, 0xFFFF, 0xA5A5, 0x5A5A},
+            {"X", 0x7, 0x00FF, 0x0055, 0x00AA},        {"Y", 0x8, 0x00FF, 0x00AA, 0x0055},
+            {"INIT_PC", 0xC, 0x001F, 0x0015, 0x000A},  {"PIN_OUT", 0xE, 0x00FF, 0x0055, 0x00AA},
+            {"PIN_DIR", 0xF, 0x00FF, 0x00AA, 0x0055},
+        };
+        for (uint8_t c = 0; c < 4; c++)
+            for (unsigned i = 0; i < sizeof core_regs / sizeof core_regs[0]; i++, regs++)
+                rw_check(core_regs[i].name, (uint8_t)(PEM_CSR_CORE_SM_CTRL(c) + core_regs[i].off), core_regs[i].mask,
+                         core_regs[i].a, core_regs[i].b, &bad);
+        rw_check("LINK_CTRL (link_en 0)", PEM_CSR_LINK_CTRL, 0x003F, 0x002A, 0x001C, &bad);
+        rw_check("LINK_TX_CFG", PEM_CSR_LINK_TX_CFG, 0x0FFF, 0x0A5A, 0x05A5, &bad);
+        regs += 2;
+        for (uint8_t s = 0; s < 4; s++, regs++)
+            rw_check("LINK_SM_CFG", (uint8_t)PEM_CSR_LINK_SM_CFG(s), 0xFFFF, 0xA55A, 0x5AA5, &bad);
+        v = read_csr(PEM_CSR_CORE_STATUS);
+        check(bad == 0, "CSR write/read back, registers x 2 values", regs, regs);
+        check(v >= 0 && (v & PEM_CORE_STATUS_ERROR) == 0, "no sticky error from those writes",
+              (uint32_t)v & 0x4, 0);
+    }
+
     write_csr(PEM_CSR_LINK_RESERVED, 0xFFFF);
     v = read_csr(PEM_CSR_CORE_STATUS);
     check(v >= 0 && (v & PEM_CORE_STATUS_ERROR) != 0, "sticky error after writing 0x6D", (uint32_t)v & 0x4, 0x4);
@@ -243,6 +373,10 @@ static void stage2(void)
     write_csr(PEM_CSR_CORE_STATUS, PEM_CORE_STATUS_ERROR);
     v = read_csr(PEM_CSR_CORE_STATUS);
     check((v & PEM_CORE_STATUS_ERROR) == 0, "sticky error cleared by W1C", (uint32_t)v & 0x4, 0);
+
+    print("  programmer: %lu packets so far, %lu reply errors in this stage\n", (unsigned long)prog_packets,
+          (unsigned long)(prog_errors - errors0));
+    chip_reset();
 }
 
 /* ---- Stage 3 ---- */
@@ -496,6 +630,7 @@ static void soak(void)
 #include "stage10.inc"
 #include "stage11.inc"
 #include "stage12.inc"
+#include "stage13.inc"
 
 /* What limits the echo rate? The same load with the CPU at full and half speed, and with
  * larger MOSI records and fewer ACKs. */
@@ -537,7 +672,7 @@ int main(void)
     board_init();
     leds(false, true, false);
     chip_reset();
-    print("\nPEm bring-up firmware. Commands: 2 3 4 5 6 7 8 9 i u n b l e s m j v a r\n");
+    print("\nPEm bring-up firmware. Commands: 2 3 4 5 6 7 8 9 i u n b l e s m j v k g a r\n");
 
     for (;;) {
         int c = console_getc();
@@ -564,6 +699,10 @@ int main(void)
         case 'u': stage11(1000); break;
         case 'v': stage11(6000); break;
         case 'n': stage12(); break;
+        case 'k': stage13(10000); break;
+        case 'g': stage_imem(); break;
+        case 'x': stage8_low(); break;
+        case 'y': stage8_cs(); break;
         case 'a': stage2(); stage3(); stage4(); stage5(); stage6(); stage7(2000); stage8(1000); stage9(1000);
             stage10(1000); stage11(1000); break;
         case 'r': chip_reset(); print("chip reset\n"); break;
