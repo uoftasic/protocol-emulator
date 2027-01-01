@@ -54,7 +54,7 @@ Every input-capable physical pad has exactly two sampling flops on the common
 clock, before mapping selection:
 
 ```text
-raw pad -> first flop -> second flop -> active mapping -> core VIO
+raw pad -> first flop -> second flop -> active mapping -> (pem_engine: virt_in_q) -> core VIO
 ```
 
 The first flop feeds only the second; routing uses only the second. Both sample
@@ -64,7 +64,15 @@ core soft reset, and divider enable do not gate or reset sampling.
 
 A pad value captured by the first flop at edge n reaches routed VIO after
 n+1 settles. A same-clock core can sample that VIO at n+2 when its execution
-enable permits it. Mapping commit uses the current second-stage sample. This
+enable permits it.
+
+In `pem_engine` the routed VIO (`o_virt_in`) is registered once more
+(`virt_in_q`) before the core array, to keep the mapping and routing logic out
+of the core's timing paths. So inside the engine a pad value captured at edge
+n is in `virt_in_q` after n+2 and a same-clock core can sample it at n+3. A
+mapping change also reaches the cores one clock after it commits; all cores are
+held or safe-idle across a mapping write, so no core observes the extra clock.
+The GMT block itself and its block tests keep the two-flop timing above. Mapping commit uses the current second-stage sample. This
 is level sampling, without pulse stretching or a coherent bus handshake.
 
 | Pad type | Input to core | Physical output data / enable |

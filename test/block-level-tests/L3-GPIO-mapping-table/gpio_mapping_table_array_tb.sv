@@ -22,6 +22,7 @@ module gpio_mapping_table_array_tb #(
     output logic [NUM_PHY - 1:0]           o_phy_outen,
 
     output logic [NUM_CORES * 8 - 1:0]     o_virt_in,
+    output logic [NUM_CORES * 8 - 1:0]     o_array_virt_in,   // o_virt_in registered once, as in pem_engine
     output logic [NUM_CORES * 8 - 1:0]     o_array_virt_out,
     output logic [NUM_CORES * 8 - 1:0]     o_array_virt_outen,
 
@@ -72,6 +73,16 @@ module gpio_mapping_table_array_tb #(
         .o_virt_in          (o_virt_in)
     );
 
+    // Same virtual input register as pem_engine (virt_in_q): the core array sees the GMT
+    // output one clock later.
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            o_array_virt_in <= '0;
+        end else begin
+            o_array_virt_in <= o_virt_in;
+        end
+    end
+
     pem_core_array #(
         .NUM_CORES     (NUM_CORES),
         .NUM_SYNC_FLAGS(8)
@@ -100,7 +111,7 @@ module gpio_mapping_table_array_tb #(
         .i_rx_fifo_ready     (i_rx_fifo_ready),
         .o_rx_drop_event     (),
 
-        .i_virt_in           (o_virt_in),
+        .i_virt_in           (o_array_virt_in),
         .o_virt_out          (o_array_virt_out),
         .o_virt_outen        (o_array_virt_outen),
 

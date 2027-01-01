@@ -146,7 +146,8 @@ module pem_engine #(
 
     logic [NUM_CORES*8-1:0]  virt_to_gmt;
     logic [NUM_CORES*8-1:0]  virt_outen_to_gmt;
-    logic [NUM_CORES*8-1:0]  gmt_to_virt;
+    logic [NUM_CORES*8-1:0]  gmt_to_virt;     // GMT o_virt_in, combinational from key/enable and the synchronizers
+    logic [NUM_CORES*8-1:0]  virt_in_q;       // gmt_to_virt registered once, drives the core array
 
     // -------------------- Address decode --------------------
 
@@ -262,6 +263,25 @@ module pem_engine #(
     assign new_error    = reject_write || (|core_csr_error) ||
                           sync_csr_error || i_link_csr_error;
 
+    // -------------------- Virtual input register --------------------
+
+    // The mapped virtual inputs are registered once before the core array. Without this
+    // stage, both the GMT mapping registers (key_q/enable_q) and the pad synchronizers
+    // reached core state (WAIT, IN, pin-direction updates) through the GMT routing mux and
+    // the core logic in one clock; gds #98 and #100 failed setup at the slow corner on
+    // that path. A pad change now reaches the cores 3 clocks after it is sampled instead
+    // of 2 (two synchronizer stages plus this one). Mapping changes reach the cores one
+    // clock later too; every core is held or safe-idle across a mapping write, so this
+    // changes no core behaviour. Reset value 0 matches the GMT output in and after reset
+    // (synchronizers and enables reset to 0). Not cleared by soft reset, like the GMT.
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            virt_in_q <= '0;
+        end else begin
+            virt_in_q <= gmt_to_virt;
+        end
+    end
+
     // -------------------- Global register updates --------------------
 
     always_ff @(posedge clk) begin
@@ -354,7 +374,7 @@ module pem_engine #(
         .o_rx_fifo_valid     (o_rx_fifo_valid),
         .i_rx_fifo_ready     (i_rx_fifo_ready),
         .o_rx_drop_event     (o_rx_drop_event),
-        .i_virt_in           (gmt_to_virt),
+        .i_virt_in           (virt_in_q),
         .o_virt_out          (virt_to_gmt),
         .o_virt_outen        (virt_outen_to_gmt),
         .i_sync_csr_addr     (sync_csr_addr),
