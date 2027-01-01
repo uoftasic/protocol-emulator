@@ -179,8 +179,22 @@ for a whole frame of 1 to 256 bytes. The first link byte of a frame is its lengt
 
 `pem_prog_spi_slave[mode]` (5 words) covers modes 0 to 3, MSB first, full duplex.
 `pem_prog_spi_slave_cs` (9 words, mode 0) also ignores clocks while CS_N is high. **Full
-duplex works up to about 4.2 MHz**, in simulation and on the boards. On the boards SPI4 of the
-STM32 is the external master, over four extra wires, with its own crystal.
+duplex works up to about 3.6 MHz** on the boards with the RTL of 06edccf, where a pin change
+reaches a core in 3 clocks. Before that change (2 clocks) the limit was about 4.2 MHz; the table
+below is from then. On the boards SPI4 of the STM32 is the external master, over four extra wires,
+with its own crystal.
+
+With 3 clocks (06edccf, `run.ps1 x` and `y`, 1 s per line):
+
+| SCLK | Boards |
+| ---- | ------ |
+| 3.00 to 3.62 MHz | No error in modes 0 to 3 or with CS_N |
+| 3.75 MHz and above | MISO errors in every mode and with CS_N |
+
+The limit does not depend on the MCU clock (CS_N program from 96 to 180 MHz). MOSI is still
+received without error. Stage 8b (2.81 and 4.00 MHz) now fails at 4.00 MHz.
+
+With 2 clocks (before 06edccf):
 
 | SCLK | Simulation | Boards |
 | ---- | ---------- | ------ |
@@ -194,7 +208,8 @@ Only the reply on MISO limits this. MOSI was received without error up to 5.62 M
 and up to 4.75 MHz with the CS_N check. The longer run (`run.ps1 s`), at 2.81 and 4.00 MHz, carried
 21,630,948 bytes each way without an error.
 
-- MISO changes 4 to 5 chip clocks after the SCLK edge: two input flip-flops, then WAIT and OUT.
+- MISO changes 5 to 6 chip clocks after the SCLK edge: two input flip-flops and the register
+  after the GPIO mapping table, then WAIT and OUT (4 to 5 clocks before 06edccf).
   Half an SCLK period has to cover that, the pads (10 ns assumed) and the set-up time of the
   master (5 ns assumed).
 - The MCU has to supply reply bytes in advance. If the FIFO is empty the core loses bit alignment.

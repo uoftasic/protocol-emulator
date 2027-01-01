@@ -85,9 +85,11 @@ Core programs can reach real devices without extra wires. Pins are from the user
 | 0 to 13, with PHY 15 and 16 high | The Ethernet PHY instead of all of the above, see below | |
 
 The user manual names the ADC AD7928, the schematic LTC2308. The board used here has an LTC2308.
-PHY 13 shares its wire with the programmer's TX. While PHY 17 is low the MCU must not send the bytes
-0x01 to 0x03 to PHY 14 as data, or anything at another baud rate: the programmer hears it too and may
-take it as a command.
+PHY 13 shares its wire with the programmer's TX, and PHY 14 its RX wire. `pem_programmer` takes any 4
+bytes it hears as a packet and answers every packet. So while PHY 17 is low the MCU must not send any
+data to PHY 14, at any baud rate: the programmer would run it as commands, and its replies would
+collide with PHY 13 on the wire to the MCU. Drive PHY 17 high from a free core first (stages 6 and
+11 do this).
 
 ## The Ethernet port
 
