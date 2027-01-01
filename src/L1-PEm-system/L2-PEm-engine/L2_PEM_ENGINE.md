@@ -73,7 +73,7 @@ L1 wires the two together (see "What L1 must provide").
 | `o_link_csr_wren` | out | 1 | Write strobe for 0x60-0x6F. |
 | `i_link_csr_dout` | in | 16 | Link readback. Returned on `o_csr_dout` for 0x60-0x6F. |
 | `i_link_csr_error` | in | 1 | Link CSR reject from the Link CSR owner. Sets CORE_STATUS[2]. |
-| `i_phy_in` | in | `NUM_PHY` | Pad inputs, passed to the GMT. |
+| `i_phy_in` | in | `NUM_PHY` | Pad inputs, passed to the GMT. The GMT's routed virtual inputs are registered once in the engine (`virt_in_q`) before the core array, so a pad change reaches the cores 3 clocks after it is sampled (2 GMT synchronizer stages + 1). See [gpio_mapping_table.md](../../../docs/gpio_mapping_table.md). |
 | `o_phy_out` | out | `NUM_PHY` | Pad outputs from the GMT. |
 | `o_phy_outen` | out | `NUM_PHY` | Pad output enables from the GMT. |
 
