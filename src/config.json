@@ -13,7 +13,7 @@
 
   "//": "PL_TARGET_DENSITY_PCT - You can increase this if Global Placement fails with error GPL-0302.",
   "//": "Users have reported that values up to 80 worked well for them.",
-  "PL_TARGET_DENSITY_PCT": 60,
+  "PL_TARGET_DENSITY_PCT": 50,
 
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 20ns == 50MHz.",
@@ -32,6 +32,19 @@
   "GRT_RESIZER_SETUP_SLACK_MARGIN": 1.5,
   "DESIGN_REPAIR_MAX_WIRE_LENGTH": 350,
   "GRT_DESIGN_REPAIR_MAX_WIRE_LENGTH": 350,
+
+  "//": "LAYERS_RC: the IHP CMOS5L tech LEF gives about 0.092 fF/um, and the PDK sets no LAYERS_RC, so",
+  "//": "every resizer step used it. On gds #105 and #109 the extracted cap of wire-dominated nets was",
+  "//": "1.5-1.65x the GRT estimate. Cap below is 1.6x the LEF value, res is the LEF value. Every routing",
+  "//": "layer must be listed: a layer left out of a corner gets no RC.",
+  "LAYERS_RC": {
+    "*": {
+      "Metal1": {"res": 8.4375e-04, "cap": 1.10e-04},
+      "Metal2": {"res": 5.15e-04, "cap": 1.49e-04},
+      "Metal3": {"res": 5.15e-04, "cap": 1.47e-04},
+      "Metal4": {"res": 5.15e-04, "cap": 1.47e-04}
+    }
+  },
 
   "//": "RUN_LINTER, LINTER_INCLUDE_PDK_MODELS - Disabling the linter is not recommended!",
   "RUN_LINTER": 1,
